@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "media/media.h"
+#include "common/pcm_convert.h"
 
 #include <cmath>
 #include <cstdio>
@@ -1042,6 +1043,15 @@ void test_capture_encode_mux_rtmp_webrtc() {
     CHECK(got_au && !reassembled_au.empty());
 }
 
+void test_pcm_silence() {
+    uint8_t u8[3] = {1, 2, 3};
+    snd::pcm_fill_silence(u8, sizeof(u8), 8);
+    CHECK(u8[0] == 0x80 && u8[1] == 0x80 && u8[2] == 0x80);
+    uint8_t s16[4] = {1, 2, 3, 4};
+    snd::pcm_fill_silence(s16, sizeof(s16), 16);
+    CHECK(s16[0] == 0 && s16[1] == 0 && s16[2] == 0 && s16[3] == 0);
+}
+
 void test_yuy2_layout() {
     uint32_t stride = 0;
     CHECK(media::yuy2_layout(2, 1, 0, 4, stride) && stride == 4);
@@ -1055,6 +1065,7 @@ void test_yuy2_layout() {
 } // namespace
 
 int main() {
+    test_pcm_silence();
     test_yuy2_layout();
     test_image_codecs_and_prober();
     test_wav_demux_decode_and_resample();

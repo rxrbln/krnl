@@ -13,6 +13,11 @@ using usr::RingSize;
 
 constexpr uint32_t kRingRoom = 64u * 1024u;
 
+inline void init_ring(uintptr_t va, uint32_t bits) {
+    *reinterpret_cast<abi::PcmRing*>(va) = abi::PcmRing{};
+    pcm_fill_silence(reinterpret_cast<void*>(va + abi::kPcmRingData), kRingRoom, bits);
+}
+
 class RingMem {
 public:
     RingMem() = default;
@@ -20,7 +25,7 @@ public:
     RingMem& operator=(const RingMem&) = delete;
 
     // For the hardware if dma is set, else for the server only; client: the process that may map it, too
-    bool create(abi::IoRing& ring, bool dma, uint64_t limit, uint32_t client = 0) {
+    bool create(abi::IoRing& ring, bool dma, uint64_t limit, uint32_t bits, uint32_t client = 0) {
         constexpr uint32_t kBytes = abi::kPcmRingData + kRingRoom;
         int32_t id = 0;
         if (dma) {
@@ -33,7 +38,7 @@ public:
         _id = static_cast<uint32_t>(id);
         _va = usr::shm_map(ring, _id);
         if (!_va) return release(ring), false;
-        __builtin_memset(reinterpret_cast<void*>(_va), 0, kBytes);
+        init_ring(_va, bits);
         return true;
     }
     void release(abi::IoRing& ring) {

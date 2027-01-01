@@ -8,6 +8,7 @@
 #include "synth/midi_synth.h"
 #include "synth/opl3.h"
 #include "common/pcm_position.h"
+#include "snd-srv/ring_mem.h"
 
 #include "vrtl/x86/sb_adpcm.h"
 
@@ -48,6 +49,20 @@ std::vector<uint8_t> tone(const snd::PcmFormat& f, double hz, double loud, size_
     std::vector<uint8_t> out(frames * f.frame());
     snd::pcm_encode(s.data(), s.size(), f.bits, out.data());
     return out;
+}
+
+void ring_initialization() {
+    std::vector<uint8_t> bytes(abi::kPcmRingData + snd::kRingRoom, 0xA5);
+    snd::init_ring(reinterpret_cast<uintptr_t>(bytes.data()), 8);
+    const auto* ring = reinterpret_cast<const abi::PcmRing*>(bytes.data());
+    check(ring->written == 0 && ring->played == 0 && ring->running == 0 && ring->waiting == 0, "8-bit ring header");
+    bool silent = true;
+    for (size_t i = abi::kPcmRingData; i < bytes.size(); ++i) silent &= bytes[i] == 0x80;
+    check(silent, "8-bit ring silence");
+    snd::init_ring(reinterpret_cast<uintptr_t>(bytes.data()), 16);
+    silent = true;
+    for (size_t i = abi::kPcmRingData; i < bytes.size(); ++i) silent &= bytes[i] == 0;
+    check(silent, "16-bit ring silence");
 }
 
 void positions() {
@@ -597,6 +612,7 @@ void gus() {
 
 int main(int argc, char** argv) {
     const bool table = argc > 1 && !strcmp(argv[1], "--instruments");
+    ring_initialization();
     positions();
     conversion();
     mixing();

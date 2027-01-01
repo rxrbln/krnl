@@ -27,7 +27,7 @@ bool Output::play(abi::IoRing& ring, Stream& s) {
 }
 
 bool Output::start_mix(abi::IoRing& ring, uint32_t rate) {
-    if (!_mem && !_mem.create(ring, _drv->streams != 0, _drv->dma_limit)) return false;
+    if (!_mem && !_mem.create(ring, _drv->streams != 0, _drv->dma_limit, _drv->bits)) return false;
     _played = _written = 0;
     const uint32_t rates[] = {rate >= 44100u ? rate : 48000u, 48000u, 44100u, _drv->sample_rate};
     for (const uint32_t r : rates) {
@@ -65,7 +65,7 @@ Stream* Output::stop(abi::IoRing& ring) {
     _direct = nullptr, _running = _started = false;
     for (Source* o : _sources) o->playing = false;
     _sources.clear();
-    if (_mem) __builtin_memset(_mem.data(), 0, kRingRoom);
+    if (_mem) pcm_fill_silence(_mem.data(), kRingRoom, _drv->bits); // _format may be a stream's
     return s;
 }
 
@@ -107,8 +107,8 @@ void Output::follow_mix(abi::IoRing& ring, uint64_t now, uint32_t gain) {
         if (!_drv->streams && !was_idle && _pushed.empty(now)) ++underruns;
         const uint32_t n = advance(ring, now, _size.distance(_played, _written)), off = _size.offset(_played);
         const uint32_t end = n < _size.bytes - off ? n : _size.bytes - off;
-        __builtin_memset(_data + off, 0, end);
-        __builtin_memset(_data, 0, n - end);
+        pcm_fill_silence(_data + off, end, _format.bits);
+        pcm_fill_silence(_data, n - end, _format.bits);
         _played = _size.add(_played, n);
         if (n) _idle = false;
     }

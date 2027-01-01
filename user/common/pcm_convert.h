@@ -20,6 +20,9 @@ struct PcmFormat {
     bool operator==(const PcmFormat& o) const { return rate == o.rate && channels == o.channels && bits == o.bits; }
 };
 
+inline uint8_t pcm_silence_byte(uint32_t bits) { return bits == 8u ? 0x80u : 0u; }
+inline void pcm_fill_silence(void* dst, size_t bytes, uint32_t bits) { __builtin_memset(dst, pcm_silence_byte(bits), bytes); }
+
 // Samples in a sum have 24 bits, which leaves room for 128 streams.
 constexpr uint32_t kSumBits = 24;
 

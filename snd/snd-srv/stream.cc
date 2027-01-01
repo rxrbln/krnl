@@ -27,7 +27,7 @@ int32_t Stream::set_params(const abi::PcmParams& p) {
 bool Stream::create(abi::IoRing& ring, const SndDev& drv) {
     if (_mem) return true;
     _size = RingSize::of(kRingRoom, _format.frame());
-    return _mem.create(ring, drv.streams != 0, drv.dma_limit, _client);
+    return _mem.create(ring, drv.streams != 0, drv.dma_limit, _format.bits, _client);
 }
 
 int32_t Stream::info(abi::IoRing& ring, const SndDev& drv, abi::PcmInfo& out) {
@@ -90,9 +90,8 @@ void Stream::fail_writes(abi::IoRing& ring, int32_t status) {
 
 void Stream::consume(uint32_t n) {
     const uint32_t off = _size.offset(_played), end = n < _size.bytes - off ? n : _size.bytes - off;
-    const int fill = _format.bits == 8u ? 0x80 : 0;
-    __builtin_memset(_mem.data() + off, fill, end);
-    __builtin_memset(_mem.data(), fill, n - end);
+    pcm_fill_silence(_mem.data() + off, end, _format.bits);
+    pcm_fill_silence(_mem.data(), n - end, _format.bits);
     _played = _size.add(_played, n);
 }
 
