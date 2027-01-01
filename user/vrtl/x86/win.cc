@@ -10,6 +10,7 @@
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/sys/stat.h"
+#include "libc/sys/wait.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
 
@@ -30,6 +31,8 @@ Win::Win(Vm& vm, Console& console, bool allow_window, bool allow_sound)
 }
 
 Win::~Win() {
+    for (int pid : _win16_children) (void)waitpid(pid, nullptr, WNOHANG);
+    _win16_children.clear();
     flush_registry();
     stop_dsound_worker();
     d3d_shutdown();

@@ -213,7 +213,8 @@ uint32_t WinMedia::command(Win& w, uint16_t id, uint16_t msg, uint32_t flags, ui
     if (disc && disc->tracks.empty()) disc = nullptr;
     if (w._trace) fprintf(stderr, "win16: MCI id=%u msg=%x flags=%x params=%x\n", id, msg, flags, p);
     if (msg == kOpen) {
-        if (!p || !w.gptr(p, 20)) return kBadParam;
+        const uint32_t need = (flags & 0x20000) ? 26u : (flags & 0x10000) ? 24u : 20u;
+        if (!p || !w.gptr(p, need)) return kBadParam;
         const auto type = flags & 0x2000 ? lower(w.read_cstr(far_va(w, w.rd32(p+8)))) : "";
         const auto file = flags & 0x200 ? w.read_cstr(far_va(w, w.rd32(p+12))) : "";
         if (w._trace) fprintf(stderr, "win16: MCI open '%s' file '%s'\n", type.c_str(), file.c_str());
@@ -331,12 +332,14 @@ uint32_t WinMedia::command(Win& w, uint16_t id, uint16_t msg, uint32_t flags, ui
         break;
     case kSet:
         if (flags & 0x400) {
+            if (!p || !w.gptr(p, 8)) return kBadParam;
             const uint32_t fmt = w.rd32(p+4);
             if (fmt != kMs && !(audio ? fmt == kMsf || fmt == kTmsf : fmt == kFrames)) return kUnsupported;
             d.format = fmt;
         }
         break;
     case kSeek: {
+        if (!(flags & 0x300) && (!p || !w.gptr(p, 8))) return kBadParam;
         const uint32_t pos = flags & 0x100 ? 0 : flags & 0x200 ? end : decode(w.rd32(p+4));
         if (pos > end) return 282;
         notify(w, d, 4);
@@ -355,6 +358,8 @@ uint32_t WinMedia::command(Win& w, uint16_t id, uint16_t msg, uint32_t flags, ui
         break;
     }
     case kPlay: {
+        if ((flags & kTo) && (!p || !w.gptr(p, 12))) return kBadParam;
+        if ((flags & kFrom) && (!p || !w.gptr(p, 8))) return kBadParam;
         uint32_t start = flags & kFrom ? decode(w.rd32(p+4)) : d.position;
         const uint32_t stop = flags & kTo ? decode(w.rd32(p+8)) : end;
         if (audio && start < end && !containing(start).audio) {
@@ -425,7 +430,7 @@ uint32_t WinMedia::command(Win& w, uint16_t id, uint16_t msg, uint32_t flags, ui
         break;
     }
     case kStatus: {
-        if (!p || !w.gptr(p, 12)) return kBadParam;
+        if (!p || !w.gptr(p, (flags & kTrack) && audio ? 16u : 12u)) return kBadParam;
         const uint32_t item = w.rd32(p+8);
         const CueTrack* t = (flags & kTrack) && audio ? track(w.rd32(p+12)) : nullptr;
         if ((flags & kTrack) && audio && !t) return 282;
@@ -451,6 +456,8 @@ uint32_t WinMedia::command(Win& w, uint16_t id, uint16_t msg, uint32_t flags, ui
     }
     case kWindow:
         if (audio) return kUnsupported;
+        if ((flags & 0x40000) && (!p || !w.gptr(p, 10))) return kBadParam;
+        if ((flags & 0x10000) && (!p || !w.gptr(p, 6))) return kBadParam;
         if (flags & 0x10000) window = w.rd16(p+4) ? w.rd16(p+4) : child;
         if (auto* o = w.get_handle(window, Win::HandleKind::kWindow); o && o->wnd && (flags & 0x40000)) o->wnd->visible = w.rd16(p+8) != 0;
         break;
@@ -629,13 +636,17 @@ uint32_t WinMedia::mmio(Win& w, uint16_t ord, uint32_t args) {
         }
         s.buffer = memory ? w.rd32(info+20) : 0;
         s.capacity = capacity;
-        if (s.buffer && ((s.buffer & 65535) + capacity > 65536 || !far_va(w, s.buffer) || !w.gptr(far_va(w, s.buffer), capacity))) return 0;
+        if (s.buffer && ((s.buffer & 65535) + capacity > 65536 || !far_va(w, s.buffer) || !w.gptr(far_va(w, s.buffer), capacity))) {
+            s.data.clear();
+            return 0;
+        }
         if (!s.buffer && !s.owned) {
             const uint32_t va = w.vm_alloc(0, 65536);
-            if (!va) return 0;
+            if (!va) { s.data.clear(); return 0; }
             const auto sel = w.win16_alloc_seg(va, 65535, false);
             if (!sel) {
                 w.vm_free(va);
+                s.data.clear();
                 return 0;
             }
             s.owned = uint32_t{sel} << 16;

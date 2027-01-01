@@ -2983,14 +2983,17 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 wr16(ptr+16, _win16_cb_frames.size());
             } else {
                 abi::x86::VmSeg cs{}, ds{}, ss{};
-                if (!win16_lookup_seg(rd16(ptr+14), cs) || !(cs.attrib & 8) ||
+                const uint16_t target_ip = rd16(ptr+12);
+                const uint16_t target_cb = rd16(ptr+16);
+                if (!win16_lookup_seg(rd16(ptr+14), cs) || !(cs.attrib & 8) || target_ip > cs.limit ||
                     !win16_lookup_seg(rd16(ptr+8), ds) || !win16_lookup_seg(rd16(ptr+10), ss) ||
-                    rd16(ptr+16) > _win16_cb_frames.size()) break;
+                    (ss.attrib & 8) || target_cb > _win16_cb_frames.size()) break;
                 regs.rsp = rd16(ptr); regs.rbp = rd16(ptr+2);
                 regs.rsi = rd16(ptr+4); regs.rdi = rd16(ptr+6);
-                regs.cs = cs; regs.ss = ss; regs.ds = ds; regs.rip = rd16(ptr+12);
-                _win16_cb_frames.resize(rd16(ptr+16));
-                ret = a.u16();
+                regs.cs = cs; regs.ss = ss; regs.ds = ds; regs.rip = target_ip;
+                _win16_cb_frames.resize(target_cb);
+                set_ret(a.u16());
+                custom_regs = true;
             }
             break;
         }
@@ -3097,12 +3100,18 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             }
             const std::string tail = end == std::string::npos ? "" : cmd.substr(end + 1);
             // Reuse the host-selected emulator. Never interpret the guest command as a host program.
-            if (_launcher.empty() || stat(_launcher.c_str(), &st)) { ret = 2; break; }
+            const bool has_slash = _launcher.find('/') != std::string::npos;
+            if (_launcher.empty() || (has_slash && stat(_launcher.c_str(), &st))) { ret = 2; break; }
             const auto pid = fork();
             if (!pid) {
-                const char* args[] = {_launcher.c_str(), "--screen", show && _allow_window ? "window" : "none",
-                                      "--", path.c_str(), tail.empty() ? nullptr : tail.c_str(), nullptr};
-                execv(args[0], const_cast<char* const*>(args));
+                std::vector<const char*> args{_launcher.c_str(), "--screen", show && _allow_window ? "window" : "none"};
+                if (!_allow_sound) { args.push_back("--sound"); args.push_back("none"); }
+                args.push_back("--");
+                args.push_back(path.c_str());
+                if (!tail.empty()) args.push_back(tail.c_str());
+                args.push_back(nullptr);
+                if (has_slash) execv(args[0], const_cast<char* const*>(args.data()));
+                else execvp(args[0], const_cast<char* const*>(args.data()));
                 _exit(1);
             }
             if (pid > 0) _win16_children.push_back(pid);
@@ -3146,6 +3155,19 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                         memset(_base + old.base + old.global_size, 0, size - old.global_size);
                     const uint32_t slots = (size + 65535u) / 65536u;
                     free_win16_segs(arg + slots * 8u, (old.global_size + 65535u) / 65536u - slots);
+                    for (uint32_t i = 0; i < slots; ++i) {
+                        auto* s = segment(static_cast<uint16_t>(arg + i * 8u));
+                        if (!s) break;
+                        const uint32_t rem = size - i * 65536u;
+                        const uint32_t lim = (slots == 1 && !_win16_full_segments)
+                                                 ? (size - 1u)
+                                                 : std::min(std::max(65535u, rem - 1u), 0xfffffu);
+                        s->limit = lim;
+                        const uint32_t slot = static_cast<uint32_t>(s->sel) >> 3;
+                        const uint64_t desc = make_desc16(s->base, lim, s->attrib);
+                        if (_hw_vmx_svm) memcpy(_base + _win16_gdt_va + slot * 8u, &desc, 8u);
+                        else if (_hw_user32) (void)_vm.set_ldt(slot, 1u, &desc);
+                    }
                     segment(arg)->global_size = size;
                     ret = arg;
                     break;

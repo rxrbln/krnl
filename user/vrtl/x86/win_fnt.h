@@ -22,6 +22,8 @@ struct WinFnt {
     static unsigned word(const uint8_t* p) { return p[0] | unsigned(p[1]) << 8; }
     static unsigned dword(const uint8_t* p) { return word(p) | word(p + 2) << 16; }
     bool read(const uint8_t* p, size_t n) {
+        name.clear();
+        glyphs.clear();
         if (n < 118 || (word(p) != 0x200 && word(p) != 0x300) || (word(p + 66) & 1)) return false;
         const unsigned size = dword(p + 2), face = dword(p + 105);
         const bool v3 = word(p) == 0x300;

@@ -1678,8 +1678,9 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
             const uint32_t src_row = src.top_down ? ry : (src.height - 1u - ry);
             const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch + usx;
             uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
-            if (is_srccopy && src.movie_overlay && src.movie_overlay->pixels.size() == src.width * src.height) {
-                auto* mask = src.movie_overlay->pixels.data() + ry * src.width + usx;
+            if (is_srccopy && src.movie_overlay &&
+                src.movie_overlay->pixels.size() == static_cast<size_t>(src.width) * src.height) {
+                auto* mask = src.movie_overlay->pixels.data() + static_cast<size_t>(ry) * src.width + usx;
                 for (int32_t x = 0; x < iw; ++x) dst[x] = mask[x].composite(dst[x], pal32[row[x]]);
             } else if (is_srccopy) {
                 int32_t x = 0;
