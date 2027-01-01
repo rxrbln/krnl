@@ -53,11 +53,16 @@ void display_idle() {
     for (uint32_t initial : {0xabcd0007u, 0x67u}) {
         uint32_t edp = 0x82000002, control = initial;
         kern_int::ConsolePanel panel{&edp, &control};
+        check("panel: mapped by GPU", panel.driver(16, 0, 16) && panel.driver(16, 16, 16));
+        check("panel: reject other owners", !panel.driver(15, 16, 16) && !panel.driver(15, 16, 15) &&
+              !panel.driver(15, 15, 16) && !panel.driver(15, 0, 0) && !panel.driver(0, 0, 0));
         hid::DisplayIdle idle;
         auto set = [&](bool dark) { return dark ? panel.blank(13) : panel.wake(); };
         auto event = [&](Type type, int value) { idle.input({static_cast<uint16_t>(type), 0, value, 0, 0, 0}); };
         const uint64_t base = 0xffffffffull - 100;
-        check("idle: 10 minutes", idle.update(base, set) == 600000);
+        check("idle: disabled by default", !idle.update(0, set) && !idle.update(86400000, set) &&
+              !idle.dark && control == initial);
+        check("idle: explicit 10 minutes", idle.configure("600", 3) && idle.update(base, set) == 600000);
         event(Type::kSync, 0);
         event(Type::kRel, 0);
         check("idle: no spurious activity", idle.update(base + 599999, set) == 1 && control == initial);
@@ -82,6 +87,11 @@ void display_idle() {
         idle.update(11300, set);
         check("idle: disable wakes", idle.configure("0", 1) && !idle.update(11400, set) && control == initial);
         check("idle: disabled", !idle.update(9999999, set) && control == initial);
+        check("idle: GPU refused blank", idle.configure("1", 1) && idle.update(0, set) == 1000 &&
+              idle.update(1000, [](bool) { return false; }) == 1000 && !idle.dark && control == initial);
+        check("idle: retry blank", !idle.update(2000, set) && idle.dark && !(control & 4));
+        idle.activity = true;
+        check("idle: wake command", idle.update(2100, set) == 1000 && control == initial);
         check("idle: owner exit", panel.blank(13) && panel.owner == 13 && panel.wake() && !panel.owner && control == initial);
         check("idle: takeover wakes", panel.blank(13) && (panel.takeover(), !panel.owner && control == initial));
         check("idle: takeover clears stale owner if panel off",

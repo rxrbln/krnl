@@ -8,7 +8,7 @@
 namespace hid {
 
 struct DisplayIdle {
-    uint32_t seconds = 600;
+    uint32_t seconds = 0;
     uint64_t last = 0;
     bool activity = true;
     bool dark = false;
