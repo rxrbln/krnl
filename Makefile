@@ -4869,7 +4869,7 @@ sdk: $(SDK_LIBS)
 	echo 'KRNL_SHARED_LIBS := $(CURDIR)/build/$(ARCH)/libSDL.so $(CURDIR)/build/$(ARCH)/libGL.so $(CURDIR)/build/$(ARCH)/libc.so'; \
 	echo 'KRNL_LIBS := $(addprefix $(CURDIR)/,$(SDK_LIBS))'; \
 	echo 'KRNL_SDL_LIB := $(CURDIR)/$(USER_SDL_LIB)'; \
-	echo 'KRNL_HEADERS := $$(shell find $(CURDIR)/include $(CURDIR)/lib/encoding $(CURDIR)/rivr/lib/unicode $(CURDIR)/lib/url $(CURDIR)/user/common -name "*.h")'; } > $(SDK_MK).new
+	echo 'KRNL_HEADERS := $$(shell find $(CURDIR)/include $(CURDIR)/lib/encoding $(CURDIR)/rivr/lib/unicode $(CURDIR)/lib/url $(CURDIR)/lib/gfx $(CURDIR)/user/common -name "*.h")'; } > $(SDK_MK).new
 	@cmp -s $(SDK_MK).new $(SDK_MK) && rm $(SDK_MK).new || mv $(SDK_MK).new $(SDK_MK)
 
 # The SDL ports in QEMU, x86_64 (docs/sdl-automation.md): their upstream test suites, or the smoke tests

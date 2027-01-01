@@ -1,0 +1,396 @@
+// Tests of lib/gfx: every way against the reference in doubles, the limits, a lost context and the GL state it leaves
+// Copyright (C) 2027 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "context.h"
+#include "reference.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <sys/wait.h>
+#include <unistd.h>
+
+using namespace gfx;
+using namespace gfx_test;
+
+namespace {
+
+int g_pass = 0, g_fail = 0, g_skipped = 0;
+void check(bool ok, const std::string& what) {
+    ok ? ++g_pass : ++g_fail;
+    if (!ok) std::printf("FAIL %s\n", what.c_str());
+}
+
+std::string name_of(const Blur& b, int w, int h) {
+    char s[120];
+    std::snprintf(s, sizeof(s), "%dx%d sigma %g %g %s", w, h, static_cast<double>(b.sigma_x), static_cast<double>(b.sigma_y), b.edge == Edge::Zero ? "zero" : "repeat");
+    return s;
+}
+
+const float kSigmas[] = {0.04f, 0.3f, 0.9f, 1.7f, 2.0f, 2.6f, 4.0f, 4.1f, 7.0f, 8.5f, 16.0f, 33.0f, 70.0f};
+struct Size { int w, h; };
+const Size kSizes[] = {{1, 1}, {7, 90}, {64, 33}, {131, 97}};
+
+void test_cpp() {
+    double worst = 0.0;
+    for (const Size& z : kSizes) for (const float s : kSigmas) for (const Edge e : {Edge::Zero, Edge::Repeat}) for (const int n : {1, 4}) {
+        const Blur b{s, s * 0.7f, e};
+        std::vector<uint8_t> px = test_picture(z.w, z.h, n, 7);
+        const Plane want = reference_blur(plane_of(px, z.w, z.h, n), {0, 0, z.w, z.h}, b);
+        std::vector<float> fl(px.begin(), px.end());
+        blur(Surface::memory(px.data(), z.w, z.h, n == 1 ? Format::A8 : Format::Rgba8), b);
+        const double d = largest_difference(px, want);
+        worst = std::max(worst, d);
+        check(d <= 2.0, "C++ " + name_of(b, z.w, z.h) + ": " + std::to_string(d));
+        if (n != 4) continue;
+        blur(Surface::memory(fl.data(), z.w, z.h, Format::RgbaF), b);
+        check(largest_difference(fl, want) <= 2.0, "C++ floats " + name_of(b, z.w, z.h) + ": " + std::to_string(largest_difference(fl, want)));
+    }
+    std::printf("  C++: largest difference %.2f of 255\n", worst);
+    // Rows with a gap behind them
+    std::vector<uint8_t> a = test_picture(50, 20, 4, 3), wide(20u * 260u, 77);
+    for (size_t y = 0; y < 20; ++y) std::memcpy(wide.data() + y * 260u, a.data() + y * 200u, 200u);
+    blur(Surface::memory(a.data(), 50, 20, Format::Rgba8), {3.0f, 3.0f, Edge::Zero});
+    blur(Surface::memory(wide.data(), 50, 20, Format::Rgba8, 260u), {3.0f, 3.0f, Edge::Zero});
+    bool same = true;
+    for (size_t y = 0; y < 20; ++y) for (size_t x = 0; x < 260; ++x) same = same && wide[y * 260u + x] == (x < 200 ? a[y * 200u + x] : 77);
+    check(same, "C++ pitch");
+    check(!blur(Surface::memory(a.data(), 50, 20, Format::Rgba8, 100u), {3.0f, 3.0f, Edge::Zero}) && !blur(Surface{}, {1.0f, 1.0f, Edge::Zero}), "C++ refuses a wrong surface");
+    // The kernel of the shader is the one of the boxes
+    for (const float s : kSigmas) {
+        const std::vector<float> k = blur_kernel(s);
+        const std::vector<double> want = reference_kernel(static_cast<double>(s));
+        double d = 0.0;
+        for (size_t i = 0; i < want.size() / 2 + 1; ++i) d = std::max(d, std::fabs((i < k.size() ? static_cast<double>(k[i]) : 0.0) - want[want.size() / 2 + i]));
+        check(d < 1e-5, "kernel " + std::to_string(s) + ": " + std::to_string(d));
+    }
+}
+
+const char* status_name(Status s) {
+    static const char* const kNames[] = {"Ok", "Unsupported", "TooLarge", "OverBudget", "Lost", "Failed"};
+    return kNames[static_cast<size_t>(s)];
+}
+
+// A picture in a texture of the caller, with other colours around it
+unsigned texture_of(const GlTable& gl, const std::vector<uint8_t>& px, int w, int h, int x, int y, int tw, int th) {
+    std::vector<uint8_t> all(static_cast<size_t>(tw) * static_cast<size_t>(th) * 4u, 200);
+    for (int r = 0; r < h; ++r)
+        std::memcpy(all.data() + (static_cast<size_t>(r + y) * static_cast<size_t>(tw) + static_cast<size_t>(x)) * 4u, px.data() + static_cast<size_t>(r) * static_cast<size_t>(w) * 4u, static_cast<size_t>(w) * 4u);
+    unsigned t = 0;
+    gl.GenTextures(1, &t);
+    gl.BindTexture(0x0DE1, t);
+    gl.TexImage2D(0x0DE1, 0, 0x1908, tw, th, 0, 0x1908, 0x1401, all.data());
+    return t;
+}
+
+// What the contexts have to draw is calculated once, before they start as copies of this process.
+std::map<std::string, Plane> g_wanted;
+bool g_collect = false;
+
+const Plane& wanted(const Plane& px, const Area& area, const std::vector<Effect>& chain) {
+    uint64_t h = 14695981039346656037u;
+    for (const double v : px.v) h = (h ^ static_cast<uint64_t>(v)) * 1099511628211u;
+    std::string key = std::to_string(h);
+    for (const int v : {px.w, px.h, px.n, area.x0, area.y0, area.x1, area.y1}) key += " " + std::to_string(v);
+    for (const Effect& e : chain) key += " " + name_of(e.blur, 0, 0);
+    const auto [it, fresh] = g_wanted.try_emplace(key);
+    if (!fresh) return it->second;
+    Plane want = px;
+    Area at{0, 0, px.w, px.h};
+    for (size_t i = 0; i < chain.size(); ++i) { // all that the rest of the chain reads
+        int mx = 0, my = 0;
+        for (size_t k = i + 1; k < chain.size(); ++k) mx += chain[k].reach_x(), my += chain[k].reach_y();
+        const Area need{area.x0 - mx, area.y0 - my, area.x1 + mx, area.y1 + my};
+        want = reference_blur(want, {need.x0 - at.x0, need.y0 - at.y0, need.x1 - at.x0, need.y1 - at.y0}, chain[i].blur);
+        at = need;
+    }
+    return it->second = want;
+}
+
+double through_gpu(Gpu& gpu, const Surface& src, const Plane& px, const Area& area, const std::vector<Effect>& chain, std::string& why) {
+    if (g_collect) return wanted(px, area, chain), 0.0;
+    Image image;
+    Status s = gpu.run(src, area, chain.data(), chain.size(), image);
+    const int w = area.x1 - area.x0, h = area.y1 - area.y0;
+    std::vector<uint8_t> got(static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(px.n));
+    if (s == Status::Ok) s = gpu.store(image, Surface::memory(got.data(), w, h, src.format));
+    gpu.release(image);
+    why = status_name(s);
+    if (s != Status::Ok) return 1e9;
+    return largest_difference(got, wanted(px, area, chain));
+}
+
+class NoGpu final : public Gpu {
+    Caps none;
+    std::string text;
+    const Caps& caps() override { return none; }
+    Status run(const Surface&, const Area&, const Effect*, size_t, Image&) override { return Status::Unsupported; }
+    Status store(const Image&, const Surface&) override { return Status::Unsupported; }
+    void release(Image&) override {}
+    void new_frame() override {}
+    size_t scratch_bytes() const override { return 0; }
+    bool lost() override { return false; }
+    void forget() override {}
+    void release_all() override {}
+    const std::string& error() const override { return text; }
+};
+
+void test_pictures(Gpu& gpu, const GlTable& gl, double most) {
+    double worst = 0.0;
+    std::string why;
+    for (const Size& z : kSizes) {
+        const std::vector<uint8_t> px = test_picture(z.w, z.h, 4, 5);
+        const Plane p = plane_of(px, z.w, z.h, 4);
+        const unsigned tex = g_collect ? 1u : texture_of(gl, px, z.w, z.h, 9, 5, z.w + 30, z.h + 12);
+        Surface src = Surface::of_texture(tex, z.w, z.h, z.w + 30, z.h + 12);
+        src.x = 9, src.y = 5;
+        for (const float s : kSigmas) for (const Edge e : {Edge::Zero, Edge::Repeat}) {
+            const Blur b{s, s * 0.7f, e};
+            const int r = std::min(blur_reach(s), 60);
+            // All of it, with what spreads beyond it, and a part
+            for (const Area& a : {Area{0, 0, z.w, z.h}, Area{-r, -r, z.w + r, z.h + r}, Area{z.w / 3, z.h / 2, z.w / 3 + 1 + z.w / 4, z.h / 2 + 1}}) {
+                const double d = through_gpu(gpu, src, p, a, {Effect::of(b)}, why);
+                worst = std::max(worst, d);
+                check(d <= most, name_of(b, z.w, z.h) + " from " + std::to_string(a.x0) + ": " + std::to_string(d) + " " + why);
+            }
+            gpu.new_frame();
+        }
+        if (!g_collect) gl.DeleteTextures(1, &tex);
+        check(through_gpu(gpu, Surface::memory(const_cast<uint8_t*>(px.data()), z.w, z.h, Format::Rgba8), p, {0, 0, z.w, z.h}, {Effect::of({2.5f, 9.0f, Edge::Zero})}, why) <= most, "from memory " + why);
+        check(through_gpu(gpu, Surface::memory(const_cast<uint8_t*>(px.data()), z.w, z.h, Format::Rgba8), p, {-9, -9, z.w, z.h},
+                          {Effect::of({2.5f, 9.0f, Edge::Zero}), Effect::of({6.0f, 1.0f, Edge::Zero})}, why) <= most + 1.0, "chain of two " + why);
+    }
+    if (!g_collect) std::printf("  largest difference %.2f of 255\n", worst);
+    std::vector<uint8_t> cover = test_picture(60, 40, 1, 9);
+    const double d = through_gpu(gpu, Surface::memory(cover.data(), 60, 40, Format::A8), plane_of(cover, 60, 40, 1), {-5, -5, 65, 45}, {Effect::of({3.0f, 12.0f, Edge::Zero})}, why);
+    check(d <= most || why == "Unsupported", "coverage " + std::to_string(d) + " " + why);
+}
+
+// Everything that glGet tells of the state that drawing 2D pictures uses
+std::map<std::string, std::vector<int>> state(const GlTable& gl) {
+    static const struct { const char* name; unsigned e; int n; } kState[] = {
+        {"program", 0x8B8D, 1}, {"array buffer", 0x8894, 1}, {"vertex array", 0x85B5, 1}, {"draw framebuffer", 0x8CA6, 1}, {"read framebuffer", 0x8CAA, 1},
+        {"viewport", 0x0BA2, 4}, {"active texture", 0x84E0, 1}, {"blend", 0x0BE2, 1}, {"scissor", 0x0C11, 1}, {"depth", 0x0B71, 1}, {"stencil", 0x0B90, 1},
+        {"cull", 0x0B44, 1}, {"dither", 0x0BD0, 1}, {"color mask", 0x0C23, 4},
+        // Not in the list of gl.h from here on
+        {"element buffer", 0x8895, 1}, {"scissor box", 0x0C10, 4}, {"blend src", 0x80C9, 1}, {"blend dst", 0x80C8, 1}, {"blend src alpha", 0x80CB, 1},
+        {"blend dst alpha", 0x80CA, 1}, {"blend equation", 0x8009, 1}, {"blend color", 0x8005, 4}, {"clear color", 0x0C22, 4}, {"stencil func", 0x0B92, 1},
+        {"stencil ref", 0x0B97, 1}, {"stencil mask", 0x0B98, 1}, {"depth mask", 0x0B72, 1}, {"renderbuffer", 0x8CA7, 1},
+        {"unpack buffer", 0x88EF, 1}, {"pack buffer", 0x88ED, 1}, {"unpack alignment", 0x0CF5, 1}, {"unpack row", 0x0CF2, 1}, {"unpack skip rows", 0x0CF3, 1},
+        {"unpack skip pixels", 0x0CF4, 1}, {"unpack swap", 0x0CF0, 1}, {"pack alignment", 0x0D05, 1}, {"pack row", 0x0D02, 1}, {"pack skip rows", 0x0D03, 1},
+        {"pack skip pixels", 0x0D04, 1}, {"pack swap", 0x0D00, 1}};
+    std::map<std::string, std::vector<int>> out;
+    for (const auto& s : kState) {
+        std::vector<int> v(static_cast<size_t>(std::max(s.n, 4)), 0);
+        gl.GetIntegerv(s.e, v.data());
+        out[s.name] = v;
+    }
+    int unit = 0;
+    gl.GetIntegerv(0x84E0, &unit);
+    for (int u = 0; u < 4; ++u) {
+        gl.ActiveTexture(0x84C0u + static_cast<unsigned>(u));
+        std::vector<int> v(2, 0);
+        gl.GetIntegerv(0x8069, &v[0]);
+        if (gl.BindSampler) gl.GetIntegerv(0x8919, &v[1]);
+        out["texture " + std::to_string(u)] = v;
+    }
+    gl.ActiveTexture(static_cast<unsigned>(unit));
+    while (gl.GetError() != 0) {} // names that this version does not know
+    return out;
+}
+
+void test_state(const GlTable& gl) {
+    static const char* const kListed[] = {"program", "array buffer", "vertex array", "draw framebuffer", "read framebuffer", "viewport", "active texture", "texture 0",
+        "blend", "scissor", "depth", "stencil", "cull", "dither", "color mask"};
+    // Values that differ from those of a new context and from what the library sets
+    unsigned tex[4], buf[3], fbo = 0, fbo_tex = 0;
+    gl.GenTextures(4, tex);
+    gl.GenBuffers(3, buf);
+    fbo_tex = texture_of(gl, std::vector<uint8_t>(4), 1, 1, 0, 0, 32, 32);
+    gl.GenFramebuffers(1, &fbo);
+    gl.BindFramebuffer(0x8D40, fbo);
+    gl.FramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, fbo_tex, 0);
+    for (unsigned u = 0; u < 4; ++u) gl.ActiveTexture(0x84C0u + u), gl.BindTexture(0x0DE1, tex[u]);
+    gl.ActiveTexture(0x84C2);
+    const std::vector<uint8_t> junk(1u << 16, 99);
+    for (const unsigned target : {0x88ECu, 0x88EBu}) gl.BindBuffer(target, buf[target == 0x88ECu ? 0 : 1]), gl.BufferData(target, static_cast<ptrdiff_t>(junk.size()), junk.data(), 0x88E4);
+    unsigned array = 0;
+    if (gl.GenVertexArrays) gl.GenVertexArrays(1, &array), gl.BindVertexArray(array);
+    gl.BindBuffer(0x8893, buf[2]);
+    gl.Viewport(3, 4, 17, 19);
+    for (const unsigned cap : {0x0BE2u, 0x0C11u, 0x0B71u, 0x0B90u, 0x0B44u}) gl.Enable(cap);
+    gl.ColorMask(0, 1, 0, 1);
+    for (const unsigned p : {0x0CF5u, 0x0D05u}) gl.PixelStorei(p, 2);
+    for (const unsigned p : {0x0CF2u, 0x0D02u}) gl.PixelStorei(p, 777);
+    for (const unsigned p : {0x0CF3u, 0x0CF4u, 0x0D03u, 0x0D04u}) gl.PixelStorei(p, 3);
+    for (const unsigned p : {0x0CF0u, 0x0D00u}) gl.PixelStorei(p, 1);
+    const auto before = state(gl);
+
+    const std::unique_ptr<Gpu> gpu = make_gl(gl);
+    check(gpu->caps().blur, "the test picture is right in a context with other state: " + gpu->error());
+    std::vector<uint8_t> px = test_picture(50, 30, 4, 2);
+    std::string why;
+    check(through_gpu(*gpu, Surface::memory(px.data(), 50, 30, Format::Rgba8), plane_of(px, 50, 30, 4), {0, 0, 50, 30}, {Effect::of({9.0f, 9.0f, Edge::Zero})}, why) <= 4.0, "blur in a context with other state " + why);
+    if (gl.GenVertexArrays) gl.BindVertexArray(array); // which the element buffer belongs to
+    const auto after = state(gl);
+    for (const auto& [name, was] : before) {
+        const bool listed = std::find(std::begin(kListed), std::end(kListed), name) != std::end(kListed);
+        check(listed || after.at(name) == was, "state changed that is not in the list: " + name);
+    }
+    gpu->release_all();
+    check(gpu->scratch_bytes() == 0, "release_all() frees all");
+    for (const unsigned cap : {0x0BE2u, 0x0C11u, 0x0B71u, 0x0B90u, 0x0B44u}) gl.Disable(cap);
+    for (const unsigned p : {0x0CF2u, 0x0D02u, 0x0CF3u, 0x0CF4u, 0x0D03u, 0x0D04u, 0x0CF0u, 0x0D00u}) gl.PixelStorei(p, 0);
+    for (const unsigned target : {0x88ECu, 0x88EBu}) gl.BindBuffer(target, 0);
+    gl.ActiveTexture(0x84C0);
+}
+
+void test_limits(const GlTable& gl) {
+    std::vector<uint8_t> px = test_picture(300, 200, 4, 2);
+    const Surface src = Surface::memory(px.data(), 300, 200, Format::Rgba8);
+    const Effect e = Effect::of({6.0f, 6.0f, Edge::Zero});
+    Limits l;
+    l.scratch_bytes = size_t{3} << 20;
+    l.programs = 2;
+    const std::unique_ptr<Gpu> gpu = make_gl(gl, l);
+    size_t most = 0;
+    for (int i = 0; i < 12; ++i) {
+        Image image;
+        const Effect one = Effect::of({0.3f + static_cast<float>(i) * 1.7f, 1.0f, i % 2 ? Edge::Zero : Edge::Repeat});
+        check(gpu->run(src, {0, 0, 100 + i * 17, 100 + i * 8}, &one, 1, image) == Status::Ok, "blur with a small cache " + std::to_string(i));
+        gpu->release(image);
+        most = std::max(most, gpu->scratch_bytes());
+    }
+    check(most <= l.scratch_bytes && most > 0, "scratch textures stay below their limit: " + std::to_string(most));
+    std::vector<Image> held;
+    Status s = Status::Ok;
+    while (s == Status::Ok && held.size() < 100) {
+        held.emplace_back();
+        s = gpu->run(src, {0, 0, 300, 200}, &e, 1, held.back());
+    }
+    check(s == Status::TooLarge && gpu->scratch_bytes() <= l.scratch_bytes, "results that are held count, too");
+    for (Image& i : held) gpu->release(i);
+    Image image;
+    check(gpu->run(src, {0, 0, 300, 200}, &e, 1, image) == Status::Ok, "and come back");
+    gpu->release(image);
+    const Blur small{1.0f, 1.0f, Edge::Zero};
+    const Effect sharp = Effect::of(small);
+    check(gpu->run(src, {0, 0, 1 << 20, 10}, &sharp, 1, image) == Status::TooLarge, "an area wider than a texture");
+    check(gpu->run(src, {0, 0, 0, 10}, &sharp, 1, image) == Status::Failed && !image.texture, "an empty area");
+    for (int i = 0; i < 70; ++i) gpu->new_frame();
+    check(gpu->scratch_bytes() == 0, "what nobody uses is freed");
+    gpu->release_all();
+
+    l = Limits{};
+    l.frame_work = 300u * 200u * 30u;
+    const std::unique_ptr<Gpu> slow = make_gl(gl, l);
+    check(slow->run(src, {0, 0, 300, 200}, &sharp, 1, image) == Status::Ok, "within the budget");
+    slow->release(image);
+    for (int i = 0; i < 3 && s != Status::OverBudget; ++i) s = slow->run(src, {0, 0, 300, 200}, &sharp, 1, image), slow->release(image);
+    check(s == Status::OverBudget, "beyond the budget");
+    slow->new_frame();
+    check(slow->run(src, {0, 0, 300, 200}, &sharp, 1, image) == Status::Ok, "a new frame has a new budget");
+    slow->release(image);
+    slow->release_all();
+
+    GlTable part = gl;
+    part.GenFramebuffers = nullptr;
+    check(!make_gl(part), "no backend without framebuffer objects");
+}
+
+void test_lost(Context& context, const GlTable& gl, int major, int minor, bool core) {
+    std::vector<uint8_t> px = test_picture(80, 60, 4, 2);
+    const Plane p = plane_of(px, 80, 60, 4);
+    const Surface src = Surface::memory(px.data(), 80, 60, Format::Rgba8);
+    std::string why;
+    GlTable table = gl;
+    static unsigned s_reset = 0;
+    table.GetGraphicsResetStatus = []() GFX_GLAPI -> unsigned { return s_reset; };
+    const std::unique_ptr<Gpu> gpu = make_gl(table);
+    check(through_gpu(*gpu, src, p, {0, 0, 80, 60}, {Effect::of({5.0f, 5.0f, Edge::Zero})}, why) <= 4.0, "before the loss");
+    s_reset = 0x8255;
+    check(gpu->lost(), "the loss is seen");
+    context.close_context();
+    gpu->forget();
+    s_reset = 0;
+    check(context.open_context(major, minor, core), "a new context");
+    check(!gpu->lost() && gpu->scratch_bytes() == 0, "nothing is left of the old one");
+    check(through_gpu(*gpu, src, p, {0, 0, 80, 60}, {Effect::of({5.0f, 5.0f, Edge::Zero})}, why) <= 4.0, "after the loss " + why);
+    gpu->release_all();
+}
+
+// In a process of its own, as Mesa reads the version to offer from the environment once
+void in_child(const char* title, const char* version, const char* glsl, int major, int minor, bool core) {
+    std::fflush(nullptr);
+    int fd[2];
+    if (pipe(fd) != 0) return;
+    const pid_t pid = fork();
+    if (pid == 0) {
+        close(fd[0]);
+        alarm(600);
+        g_pass = g_fail = 0;
+        if (version) setenv("MESA_GL_VERSION_OVERRIDE", version, 1), setenv("MESA_GLSL_VERSION_OVERRIDE", glsl, 1);
+        Egl egl;
+        Context context(egl);
+        const bool ok = egl.load() && context.open(egl.get_display(nullptr), major, minor, core);
+        if (ok) {
+            const GlTable gl = load_table(egl);
+            for (const bool half : {true, false}) {
+                Limits l;
+                l.half_float = half;
+                const std::unique_ptr<Gpu> gpu = make_gl(gl, l);
+                if (!gpu) { check(false, "functions are missing"); break; }
+                const Caps& c = gpu->caps();
+                check(c.blur, "the test picture: " + gpu->error());
+                std::printf("%s: %s, OpenGL %s, %s, test picture %d\n", title, c.renderer.c_str(), c.version.c_str(), c.half_float ? "16 bit floats" : "8 bits", c.blur_error);
+                if (half && !c.half_float) { gpu->release_all(); continue; }
+                test_pictures(*gpu, gl, half ? 2.0 : 3.0);
+                gpu->release_all();
+            }
+            test_limits(gl);
+            test_state(gl);
+            test_lost(context, gl, major, minor, core);
+        }
+        const int res[3] = {ok, g_pass, g_fail};
+        const bool sent = write(fd[1], res, sizeof(res)) == static_cast<ssize_t>(sizeof(res));
+        std::fflush(nullptr);
+        _exit(sent ? 0 : 1);
+    }
+    close(fd[1]);
+    int res[3] = {0, 0, 0}, status = 0;
+    const bool got = read(fd[0], res, sizeof(res)) == static_cast<ssize_t>(sizeof(res));
+    close(fd[0]);
+    waitpid(pid, &status, 0);
+    check(got && WIFEXITED(status) && WEXITSTATUS(status) == 0, std::string(title) + " ended early");
+    if (got && !res[0]) ++g_skipped, std::printf("SKIPPED %s: no context\n", title);
+    g_pass += res[1];
+    g_fail += res[2];
+}
+
+} // namespace
+
+int main() {
+    if (!getenv("GFX_TEST_CARD")) { // the same everywhere
+        setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+        setenv("EGL_PLATFORM", "surfaceless", 1);
+        const char* mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+        if (access(mesa, R_OK) == 0) setenv("__EGL_VENDOR_LIBRARY_FILENAMES", mesa, 1);
+    }
+    test_cpp();
+    {
+        NoGpu none;
+        g_collect = true;
+        const int pass = g_pass;
+        test_pictures(none, {}, 0.0);
+        g_pass = pass;
+        g_collect = false;
+    }
+    in_child("2.1", "2.1", "120", 0, 0, false);
+    in_child("3.0", "3.0", "130", 0, 0, false);
+    in_child("3.3 core", nullptr, nullptr, 3, 3, true);
+    in_child("default", nullptr, nullptr, 0, 0, false);
+    std::printf("gfx: %d passed, %d failed, %d contexts skipped\n", g_pass, g_fail, g_skipped);
+    return g_fail ? 1 : 0;
+}
