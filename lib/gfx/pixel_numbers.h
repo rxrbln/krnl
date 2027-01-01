@@ -9,6 +9,10 @@
 
 namespace gfx {
 
+// The effects of blend.glsl, in the order of Blend
+#define GFX_BLENDS(X) X(multiply) X(screen) X(overlay) X(darken) X(lighten) X(color_dodge) X(color_burn) X(hard_light) X(soft_light) \
+    X(difference) X(exclusion) X(hue) X(saturation) X(color) X(luminosity)
+
 inline pixel::MatrixNumbers numbers_of(const Matrix& m) { // columns from rows
     pixel::MatrixNumbers n;
     for (size_t i = 0; i < 20; ++i) n.matrix[i % 5][i / 5] = m.m[i];

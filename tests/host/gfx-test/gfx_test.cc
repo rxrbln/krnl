@@ -233,10 +233,8 @@ void numbers_for(pixel::MatrixNumbers& n) {
     const float m[20] = {.5f, .2f, .1f, 0, .1f, .1f, .6f, .1f, 0, .1f, .2f, .2f, 1.5f, 0, -.1f, 0, 0, 0, .9f, .05f};
     for (size_t i = 0; i < 20; ++i) n.matrix[i % 5][i / 5] = m[i];
 }
-void numbers_for(pixel::MultiplyNumbers&) {}
 void numbers_for(pixel::CompositeNumbers& n) { n = {{0.6f, -0.3f, 0.9f, -0.8f}, {0.4f, 0.05f}}; }
-void numbers_for(pixel::To_linearNumbers&) {}
-void numbers_for(pixel::To_srgbNumbers&) {}
+template <class N> void numbers_for(N&) { static_assert(sizeof(N) == 1, "its numbers are missing"); }
 
 template <int N, class T, class F> void with_inputs(F f, T* out, const std::vector<T>* in) {
     if constexpr (N == 1) f(out, in[0].data());

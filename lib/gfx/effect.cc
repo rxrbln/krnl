@@ -86,6 +86,9 @@ bool apply(const Effect& e, const Surface& in, const Surface& in2, const Surface
     case Effect::Kind::Composite:
         for (int y = 0; y < out.h; ++y) pixel::composite(line(out, y), line(in, y), line(in2, y), out.w, numbers_of(e.composite));
         break;
+    case Effect::Kind::Blend:
+        for (int y = 0; y < out.h; ++y) blend(line(out, y), line(in, y), line(in2, y), out.w, e.blend);
+        break;
     case Effect::Kind::Space:
         for (int y = 0; y < out.h; ++y)
             if (e.space == Space::Linear) pixel::to_linear(line(out, y), line(in, y), out.w, {});

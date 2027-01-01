@@ -46,6 +46,8 @@ const span::Shader* const kShaders[] = {GFX_PIXEL_EFFECTS(GFX_SHADER)};
 enum class Pixel : int { GFX_PIXEL_EFFECTS(GFX_INDEX) };
 #undef GFX_INDEX
 constexpr int what_of(Pixel p) { return kPixel - static_cast<int>(p); }
+constexpr int what_of(Blend b) { return what_of(Pixel::kMultiply) - static_cast<int>(b); }
+static_assert(what_of(Blend::Overlay) == what_of(Pixel::kOverlay) && what_of(Blend::Luminosity) == what_of(Pixel::kLuminosity));
 const span::Shader* shader_of(int what) { return what <= kPixel ? kShaders[kPixel - what] : nullptr; }
 
 int version_hundreds(const char* s) {    // "3.30 NVIDIA" gives 330
@@ -757,6 +759,11 @@ Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effe
             const pixel::CompositeNumbers c = numbers_of(e.composite);
             const Level* const two[2] = {&a, &made[static_cast<size_t>(e.input(1, i) + 1)]};
             s = whole(what_of(Pixel::kComposite), two, own.kept, &c, next);
+            break;
+        }
+        case Effect::Kind::Blend: {
+            const Level* const two[2] = {&a, &made[static_cast<size_t>(e.input(1, i) + 1)]};
+            s = whole(what_of(e.blend), two, own.kept, nullptr, next);
             break;
         }
         case Effect::Kind::Caller: s = Status::Unsupported; break;

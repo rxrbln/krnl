@@ -2,6 +2,7 @@
 // Copyright (C) 2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 // An effect is a function with the name of its file that takes one to four vec4, premultiplied RGBA, and returns one.
+// A file with several names them in a line "#pragma effects a b c", which compilers ignore.
 // It may use uniforms of floats and no textures. Loops are refused.
 
 #include "core/shader/glsl.h"
@@ -29,8 +30,10 @@ using namespace gpu::shader;
     std::exit(1);
 }
 
-struct Effect {
-    std::string file, name, text;
+struct Named {
+    std::string file, source, text, name; // `source` is the name of the text
+};
+struct Effect : Named {
     int         inputs = 0;
     glsl::Program program;
 };
@@ -248,17 +251,28 @@ int main(int argc, char** argv) {
     if (argc < 3) fail("glsl2span", "<out.h> <effect.glsl>...");
     std::string out = "// Written by tool/glsl2span.cc from glsl/*.glsl, do not edit\n\n#pragma once\n\n#include \"gfx/span.h\"\n\nnamespace gfx::pixel {\n\nusing namespace span;\n";
     std::string all;
+    std::vector<Named> effects;
     for (int i = 2; i < argc; ++i) {
-        Effect e;
+        Named e;
         e.file = argv[i];
         const size_t slash = e.file.rfind('/') + 1, dot = e.file.rfind(".glsl");
         if (dot == std::string::npos) fail(e.file, "is not named <effect>.glsl");
-        e.name = e.file.substr(slash, dot - slash);
+        e.source = e.file.substr(slash, dot - slash);
         std::ifstream in(e.file, std::ios::binary);
         std::stringstream text;
         text << in.rdbuf();
         if (!in) fail(e.file, "can not be read");
         e.text = text.str();
+        out += "\ninline constexpr char " + e.source + "_glsl[] = R\"glsl(" + e.text + ")glsl\";\n";
+        const std::string mark = "#pragma effects ";
+        const size_t at = e.text.find("\n" + mark);
+        const size_t from = at + 1 + mark.size();
+        std::istringstream names(at == std::string::npos ? e.source : e.text.substr(from, e.text.find('\n', from) - from));
+        while (names >> e.name) effects.push_back(e);
+    }
+    for (const Named& n : effects) {
+        Effect e;
+        static_cast<Named&>(e) = n;
         e.inputs = parameters(e);
         compile(e);
         std::string body, members, numbers;
@@ -276,10 +290,9 @@ int main(int argc, char** argv) {
             numbers += std::string("{\"") + full_name(e, u) + "\", " + std::to_string(u.rows) + ", " + std::to_string(u.array * u.cols) + ", offsetof(" + upper(e.name) + "Numbers, " + w.name(u) + ")}, ";
         }
         const std::string type = upper(e.name) + "Numbers";
-        out += "\ninline constexpr char " + e.name + "_glsl[] = R\"glsl(" + e.text + ")glsl\";\n";
-        out += "struct " + type + " {\n" + members + "};\n";
+        out += "\nstruct " + type + " {\n" + members + "};\n";
         if (count) out += "inline constexpr Number " + e.name + "_numbers[] = {" + numbers + "};\n";
-        out += "inline constexpr Shader " + e.name + "_shader = {\"" + e.name + "\", " + e.name + "_glsl, " + std::to_string(e.inputs) + ", " +
+        out += "inline constexpr Shader " + e.name + "_shader = {\"" + e.name + "\", " + e.source + "_glsl, " + std::to_string(e.inputs) + ", " +
                (count ? e.name + "_numbers" : "nullptr") + ", " + std::to_string(count) + "};\n";
         all += " X(" + e.name + ", " + upper(e.name) + ")";
         std::string pixels, rows, list;

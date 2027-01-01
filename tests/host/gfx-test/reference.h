@@ -110,6 +110,49 @@ inline double reference_composite(const gfx::Composite& c, double t, double b, d
     return static_cast<double>(c.k[0]) * t * b + static_cast<double>(c.k[1]) * t + static_cast<double>(c.k[2]) * b + static_cast<double>(c.k[3]);
 }
 
+// Compositing 1, 10: colours that are not premultiplied, as the specification writes them
+inline void reference_blend(gfx::Blend mode, const double* cb, const double* cs, double* o) {
+    using B = gfx::Blend;
+    const auto lum = [](const double* c) { return 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]; };
+    const auto sat = [](const double* c) { return std::max({c[0], c[1], c[2]}) - std::min({c[0], c[1], c[2]}); };
+    const auto set_lum = [&](const double* c, double l) {
+        const double d = l - lum(c);
+        for (int k = 0; k < 3; ++k) o[k] = c[k] + d;
+        const double y = lum(o), n = std::min({o[0], o[1], o[2]}), x = std::max({o[0], o[1], o[2]});
+        for (int k = 0; k < 3; ++k) {
+            if (n < 0.0) o[k] = y + (o[k] - y) * y / (y - n);
+            if (x > 1.0) o[k] = y + (o[k] - y) * (1.0 - y) / (x - y);
+        }
+    };
+    double t[3];
+    const auto set_sat = [&](const double* c, double s) { // the least 0, the largest s
+        const double least = std::min({c[0], c[1], c[2]}), range = sat(c);
+        for (int k = 0; k < 3; ++k) t[k] = range > 0.0 ? (c[k] - least) * s / range : 0.0;
+    };
+    if (mode == B::Hue) { set_sat(cs, sat(cb)); set_lum(t, lum(cb)); return; }
+    if (mode == B::Saturation) { set_sat(cb, sat(cs)); set_lum(t, lum(cb)); return; }
+    if (mode == B::Color) { set_lum(cs, lum(cb)); return; }
+    if (mode == B::Luminosity) { set_lum(cb, lum(cs)); return; }
+    const auto hard = [](double b, double s) { return s <= 0.5 ? b * 2.0 * s : b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0); };
+    for (int k = 0; k < 3; ++k) {
+        const double b = cb[k], s = cs[k], d = b <= 0.25 ? ((16.0 * b - 12.0) * b + 4.0) * b : std::sqrt(b);
+        switch (mode) {
+        case B::Multiply: o[k] = b * s; break;
+        case B::Screen: o[k] = b + s - b * s; break;
+        case B::Overlay: o[k] = hard(s, b); break;
+        case B::Darken: o[k] = std::min(b, s); break;
+        case B::Lighten: o[k] = std::max(b, s); break;
+        case B::ColorDodge: o[k] = b == 0.0 ? 0.0 : s >= 1.0 ? 1.0 : std::min(1.0, b / (1.0 - s)); break;
+        case B::ColorBurn: o[k] = b >= 1.0 ? 1.0 : s <= 0.0 ? 0.0 : 1.0 - std::min(1.0, (1.0 - b) / s); break;
+        case B::HardLight: o[k] = hard(b, s); break;
+        case B::SoftLight: o[k] = s <= 0.5 ? b - (1.0 - 2.0 * s) * b * (1.0 - b) : b + (2.0 * s - 1.0) * (d - b); break;
+        case B::Difference: o[k] = std::fabs(b - s); break;
+        case B::Exclusion: o[k] = b + s - 2.0 * b * s; break;
+        default: o[k] = 1e9;
+        }
+    }
+}
+
 // A graph on a picture of RGBA with `pad` pixels of nothing around it, enough for all that the steps move and spread; then the part `area`
 inline Plane reference_graph(const Plane& src, const std::vector<gfx::Effect>& graph, int pad, const gfx::Area& area) {
     using gfx::Effect;
@@ -137,6 +180,18 @@ inline Plane reference_graph(const Plane& src, const std::vector<gfx::Effect>& g
                 const double ta = t.v[at + 3] / 255.0, ba = b.v[at + 3] / 255.0, a = std::clamp(reference_composite(e.composite, ta, ba, ta, ba), 0.0, 1.0);
                 for (size_t c = 0; c < 3; ++c) out.v[at + c] = std::clamp(reference_composite(e.composite, t.v[at + c] / 255.0, b.v[at + c] / 255.0, ta, ba), 0.0, a) * 255.0;
                 out.v[at + 3] = a * 255.0;
+            });
+            break;
+        }
+        case Effect::Kind::Blend: {
+            const Plane &t = input(0), &b = input(1);
+            each([&](size_t at) {
+                const double ta = t.v[at + 3] / 255.0, ba = b.v[at + 3] / 255.0;
+                double cs[3], cb[3], o[3];
+                for (size_t c = 0; c < 3; ++c) cs[c] = ta > 0.0 ? t.v[at + c] / 255.0 / ta : 0.0, cb[c] = ba > 0.0 ? b.v[at + c] / 255.0 / ba : 0.0;
+                reference_blend(e.blend, cb, cs, o);
+                for (size_t c = 0; c < 3; ++c) out.v[at + c] = 255.0 * (ta * (1.0 - ba) * cs[c] + ba * (1.0 - ta) * cb[c] + ta * ba * o[c]);
+                out.v[at + 3] = 255.0 * (ta + ba - ta * ba);
             });
             break;
         }

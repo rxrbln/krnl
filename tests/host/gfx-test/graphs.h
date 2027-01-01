@@ -61,6 +61,8 @@ inline std::vector<GraphCase> graph_cases() {
     }
     for (const Op op : {Op::Over, Op::In, Op::Out, Op::Atop, Op::Xor, Op::Lighter, Op::Arithmetic})
         add("operator " + std::to_string(static_cast<int>(op)), {Effect::of(Offset{11, 7}), step(Effect::of(Composite{op, {-0.5f, 0.9f, 0.7f, 0.05f}}), 0)});
+    for (int b = 0; b < kBlends; ++b)
+        add("blend mode " + std::to_string(b), {Effect::of(Offset{11, 7}), step(Effect::of(static_cast<Blend>(b)), 0)});
     add("unused steps", {Effect::of(Offset{2, 2}), step(blur(3.0f), 0), step(Effect::of(Matrix{}), Effect::kSource)});
     add("nothing left", {cut(blur(2.0f), {70, 0, 80, 10}), Effect::of(Offset{0, 1})});
     add("moved away", {Effect::of(Offset{1000000000, -1000000000})});

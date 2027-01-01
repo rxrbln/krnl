@@ -36,21 +36,29 @@ struct Composite {
     void factors(float f[6]) const;
 };
 
+// The blend modes of Compositing 1, one premultiplied picture on top of another
+enum class Blend : uint8_t {
+    Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion,
+    Hue, Saturation, Color, Luminosity
+};
+constexpr int kBlends = 15;
+
 // To linear light or back to sRGB by the curves of IEC 61966-2-1, on colours that are not premultiplied
 enum class Space : uint8_t { Linear, Srgb };
 
 // One step: what is done, its numbers, and to what. No code.
 struct Effect {
-    enum class Kind : uint8_t { Blur, Matrix, Offset, Flood, Composite, Space, Caller }; // Caller: see Steps, not on the GPU
+    enum class Kind : uint8_t { Blur, Matrix, Offset, Flood, Composite, Blend, Space, Caller }; // Caller: see Steps, not on the GPU
     static constexpr int kBefore = -2; // the result of the step before, of the first one the source
     static constexpr int kSource = -1;
 
     Kind      kind = Kind::Blur;
     bool      cut = false;   // outside of `keep`, in pixels of the source, is nothing
     Space     space = Space::Linear;
+    gfx::Blend blend = gfx::Blend::Multiply;
     uint8_t   takes = 0;     // number of pictures, for Caller
     int       in = kBefore;  // or the number of an earlier step
-    int       in2 = kSource; // what Composite draws on
+    int       in2 = kSource; // what Composite and Blend draw on
     Area      keep;
     Blur      blur;
     Matrix    matrix;
@@ -63,6 +71,7 @@ struct Effect {
     static Effect of(const Offset& o) { Effect e; e.kind = Kind::Offset; e.offset = o; return e; }
     static Effect of(const Flood& f) { Effect e; e.kind = Kind::Flood; e.flood = f; return e; }
     static Effect of(const Composite& c) { Effect e; e.kind = Kind::Composite; e.composite = c; return e; }
+    static Effect of(gfx::Blend b) { Effect e; e.kind = Kind::Blend; e.blend = b; return e; }
     static Effect of_caller(int takes) { Effect e; e.kind = Kind::Caller; e.takes = static_cast<uint8_t>(takes < 0 ? 0 : takes > 2 ? 2 : takes); return e; }
     static Effect of(Space s) { Effect e; e.kind = Kind::Space; e.space = s; return e; }
 
@@ -70,7 +79,7 @@ struct Effect {
     int reach_x() const { return kind == Kind::Blur ? blur_reach(blur.sigma_x) : 0; }
     int reach_y() const { return kind == Kind::Blur ? blur_reach(blur.sigma_y) : 0; }
     bool repeats() const { return kind == Kind::Blur && blur.edge == Edge::Repeat; }
-    int inputs() const { return kind == Kind::Caller ? takes : kind == Kind::Flood ? 0 : kind == Kind::Composite ? 2 : 1; }
+    int inputs() const { return kind == Kind::Caller ? takes : kind == Kind::Flood ? 0 : kind == Kind::Composite || kind == Kind::Blend ? 2 : 1; }
     // Number of the step that input 0 or 1 of step `i` comes from, kSource, or kBefore if there is no such step
     int input(int k, size_t i) const {
         const int at = k == 0 ? in : in2;
@@ -80,8 +89,16 @@ struct Effect {
 };
 
 // One step in memory: all pictures are RgbaF of the same size, `out` may be one of the inputs. `in` is not read by a flood,
-// `in2` only by Composite. `keep` counts from the first pixel. Every way is within 2 of 255 of what is said above.
+// `in2` only by Composite and Blend. `keep` counts from the first pixel. Every way is within 2 of 255 of what is said above.
 bool apply(const Effect& e, const Surface& in, const Surface& in2, const Surface& out);
+
+// n pixels of `top` on `below`; `out` may be one of the two
+void blend(uint8_t* out, const uint8_t* top, const uint8_t* below, int n, Blend mode);
+void blend(float* out, const float* top, const float* below, int n, Blend mode);
+void composite(uint8_t* out, const uint8_t* top, const uint8_t* below, int n, const Composite& c);
+// For a shader of the caller: GLSL with the function `name`, vec4 name(vec4 top, vec4 below)
+struct BlendSource { const char *name, *glsl; };
+BlendSource blend_source(Blend mode);
 
 // What the library has no effect for
 class Steps {
