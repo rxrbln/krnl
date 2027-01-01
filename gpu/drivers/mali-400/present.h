@@ -33,15 +33,17 @@ struct ColorTarget {
     uint32_t rgba, bgra;
     gpu::Vec<ColorWindow> slots;
     unsigned count;
+    bool preserve = false, linear = false;
 
     void discard() {
         surface = {};
         count = 0;
+        linear = preserve = false;
     }
 
     void store() {
         const auto pixel = gpu::splat(cpu_to_le32(bgra));
-        for (unsigned y = 0; y < region.h; ++y) {
+        for (unsigned y = 0; !preserve && y < region.h; ++y) {
             auto* row = raster32::at(surface, region.x, region.y + y);
             for (unsigned x = 0; x < region.w; x += 4) __builtin_memcpy(row + 4 * x, &pixel, 16);
         }
@@ -49,13 +51,22 @@ struct ColorTarget {
             const auto& slot = slots[i];
             const auto& r = slot.box;
             for (unsigned y = 0; y < r.h; ++y)
-                __builtin_memcpy(raster32::at(surface, r.x, r.y + y), slot.cpu + y * r.w * 4, r.w * 4);
+                copy_span(raster32::at(surface, r.x, r.y + y), slot.cpu + y * r.w * 4, r.w * 4);
             ++color_readbacks;
         }
         discard();
     }
 
-    bool bind(Commands& cmd, const P::Rect& box) {
+    bool bind(Commands& cmd, const P::Rect& box, bool& reuse) {
+        for (unsigned i = 0; i < count; ++i) {
+            auto& slot = slots[i];
+            if (slot.box.x != box.x || slot.box.y != box.y) continue;
+            slot.map(cmd.j);
+            cmd.color_va = kTileAperture;
+            cmd.color_pitch = box.w * 4;
+            reuse = true;
+            return true;
+        }
         if (count == slots.size() && !slots.push({})) return false;
         auto& slot = slots[count];
         if (!slot.cpu) {
@@ -65,6 +76,10 @@ struct ColorTarget {
             slot.physical = uint32_t(pa);
         }
         slot.box = box;
+        if (preserve) {
+            for (unsigned y = 0; y < box.h; ++y)
+                copy_span(slot.cpu + y * box.w * 4, raster32::at(surface, box.x, box.y + y), box.w * 4);
+        }
         slot.map(cmd.j);
         cmd.color_va = kTileAperture;
         cmd.color_pitch = box.w * 4;
@@ -109,7 +124,7 @@ bool defer_color(FbDev* display, const P::Surface& c, const P::Clear& clear) {
     uint8_t pixel[16];
     const auto& r = color_clear.region;
     if (!raster32::valid_surface(c) || !display->fb_dma || c.fmt != abi::PipeFmt::kB8G8R8A8Unorm ||
-        c.width != display->width || c.height != display->height || c.mem.size <= kPageBytes ||
+        c.width > 2048 || c.height > 1280 || c.mem.size <= kPageBytes ||
         overlaps(c.mem, reinterpret_cast<uintptr_t>(display->pixels), display->fb_bytes) ||
         r.w % kTileSize || !can_copy_height(r) || !gpu::sw::sw_pack_clear(c.fmt, clear, pixel)) return false;
 
@@ -126,11 +141,25 @@ bool defer_color(FbDev* display, const P::Surface& c, const P::Clear& clear) {
     return false;
 }
 
-ColorTarget* retain_color(const P::Surface& c, bool cleared) {
+ColorTarget* retain_color(const P::Surface& c, bool cleared, const P::Rect* clip) {
     for (auto& t : colors) {
         if (!overlaps(t.surface.mem, c.mem.vram, c.mem.size)) continue;
-        if (cleared && !t.count && RenderPass::same(t.surface, c)) return &t;
+        if (RenderPass::same(t.surface, c) && ((cleared && !t.count) ||
+            (clip && (t.linear || contains(*clip, t.region)) && contains(t.region, *clip)))) return &t;
         t.store();
+    }
+    // A partial update can start from a linear host image. Import each
+    // window only once and preserve the rest of the host image on resolve.
+    if (clip && clip->w % kTileSize == 0 && clip->h % kTileSize == 0 &&
+        clip->w <= 2048 && clip->h <= 1280 && c.fmt == abi::PipeFmt::kB8G8R8A8Unorm &&
+        clip->x + clip->w <= c.width && clip->y + clip->h <= c.height) {
+        for (auto& t : colors) {
+            if (t.surface.valid()) continue;
+            t.surface = c;
+            t.region = *clip;
+            t.preserve = true;
+            return &t;
+        }
     }
     return nullptr;
 }
@@ -214,16 +243,103 @@ bool copy_window(Mali400& gpu, uint32_t dst, uint32_t pitch, uint32_t w, uint32_
     return va && copy_window(batch, va, pitch, w, h, clear, src) && batch.jobs.finish();
 }
 
-Result present_tiles(FbDev* display, uintptr_t start, uint32_t pitch, const P::Rect& r) {
+using WindowFrames = fb::WindowMailbox<copy_span, dma_barrier>;
+static WindowFrames frames;
+static bool release_present(FbDev*);
+
+static bool can_seed_frames(const FbDev& d, const P::Rect& r) {
+    // A full-screen write already covers both spares before use. A
+    // short last strip needs room to back up to a full tile. All source
+    // rows must be aligned for an unnormalized texture reload.
+    return (r.w != d.width || r.h != d.height) && d.width && d.width <= 2048 &&
+        !(d.width % 64) && d.pitch == d.width * 4 && d.height >= kWindow &&
+        !(d.scanout_dma % kPageBytes) && !(d.scanout_span % kPageBytes);
+}
+
+// Copy the inherited desktop to both window buffers with one texture
+// fetch. Use only the display aperture, leaving color and depth intact.
+static bool seed_frames(FbDev* d) {
+    constexpr unsigned base = FrameMap::kDisplayVa, span = 2u << 20;
+    const unsigned pitch = d->pitch;
+    static_assert(kWindow * 2048 * 4 <= span);
+    bool ok = true;
+    for (unsigned row = 0; row < d->height; row += kWindow) {
+        const unsigned left = d->height - row;
+        const unsigned h = left >= kWindow ? kWindow : (left + 15) & ~15u;
+        // A short final strip overlaps its predecessor by at most 15 rows.
+        const unsigned y = left >= kWindow ? row : d->height - h;
+        const unsigned off = y * pitch, delta = off % kPageBytes, page = off - delta;
+        const unsigned bytes = delta + h * pitch;
+        frame_map.map(base, d->fb_dma + page, bytes, 3);
+        frame_map.map(base + span, d->scanout_dma + page, bytes, 5);
+        frame_map.map(base + 2 * span, d->scanout_dma + d->scanout_span + page, bytes, 5);
+        Commands cmd{device};
+        frame_map.begin(cmd, {0, 0, d->width, h});
+        cmd.reload(d->width, h, false, false, base + delta);
+        cmd.color_va = base + span + delta;
+        cmd.mirror = base + 2 * span + delta;
+        cmd.color_pitch = cmd.mirror_pitch = pitch;
+        ok = cmd.run(d->width, h, false, false);
+        if (!ok) break;
+    }
+    frame_map.unmap(base, 3 * span);
+    return ok;
+}
+
+static Result show_tiles(FbDev* display, uintptr_t start, uint32_t pitch, const P::Rect& r, bool post) {
+    if (!finish_present(display, true) || !frames.submit(display, false)) return Result::kFailed;
+
+    if (frames.active() && (!post || !frames.matches(r)) && !release_present(display)) return Result::kFailed;
     const uint64_t addr = display->fb_dma;
     const uint64_t bytes = uint64_t{display->pitch} * display->height;
-    if (!device.ready || !addr || display->bpp != 32 || display->pitch % 8 || addr % kPageBytes ||
-        bytes > display->fb_bytes || bytes > (uint64_t{1} << 32) || addr > (uint64_t{1} << 32) - bytes ||
-        uint64_t{display->pitch} * kWindow + kPageBytes > kScreenBytes || r.x % kTileSize)
-        return Result::kDeclined;
+    const bool valid = device.ready && addr && display->bpp == 32 && !(display->pitch % 8) && !(addr % kPageBytes) &&
+        bytes <= display->fb_bytes && bytes <= (uint64_t{1} << 32) && addr <= (uint64_t{1} << 32) - bytes &&
+        r.w && r.h && !(r.x % kTileSize) && r.y + uint64_t(r.h) <= display->height &&
+        r.x + uint64_t(r.w) <= display->pitch / 4;
+    const bool linear = valid && bytes <= (8u << 20);
+    Writeback copy{start, pitch, r, false, post};
+    if (!flush_pass(display, false, linear ? &copy : nullptr)) return Result::kFailed;
+    if (copy.done) return Result::kSubmitted;
+    if (!valid || uint64_t{display->pitch} * kWindow + kPageBytes > kScreenBytes) return Result::kDeclined;
     for (const auto& t : colors) {
         if (!t.surface.valid() || start != t.surface.mem.vram || pitch != t.surface.pitch ||
             r.x != t.region.x || r.y != t.region.y || r.w != t.region.w || r.h != t.region.h) continue;
+        if (t.linear && t.count) {
+            if (!linear || !frame_map.ensure(device)) return Result::kDeclined;
+            for (unsigned i = 0; i < t.count; ++i) {
+                const auto& slot = t.slots[i];
+                frame_map.map(FrameMap::kColorVa + (slot.box.y - r.y) * r.w * 4,
+                              slot.physical, slot.box.h * r.w * 4);
+            }
+            frame_map.map(FrameMap::kDisplayVa, uint32_t(frames.address(display)), unsigned(bytes), 5);
+            Commands cmd{device};
+            if (copy_plan.matches(r)) copy_plan.reuse(cmd);
+            else {
+                frame_map.begin(cmd, r);
+                cmd.reload(r.w, r.h, false, false, FrameMap::kColorVa);
+            }
+            cmd.color_va = FrameMap::kDisplayVa + r.y * display->pitch + r.x * 4;
+            cmd.color_pitch = display->pitch;
+            const auto t0 = usr::clock_us(*device.io);
+            // A sparse frame needs a copy of the whole retained image.
+            // Keep the source and display mappings until the PP retires.
+            Mali400::Batch jobs{device};
+            cmd.post = post && frames.active() && spare.table_pa;
+            const bool ok = cmd.run(r.w, r.h, false, false, 0, cmd.post ? &jobs : nullptr);
+            device.present_us += usr::clock_us(*device.io) - t0;
+            if (ok && jobs.pending_pp)
+                return post_pixels(display, jobs, true, t.surface.mem, {}) ? Result::kSubmitted : Result::kFailed;
+            frame_map.unmap(FrameMap::kDisplayVa, unsigned(bytes));
+            if (!ok) {
+                display->hw_info = "mali400-present-failed";
+                device.ready = false;
+                return Result::kFailed;
+            }
+            return frames.show(display) ? Result::kSubmitted : Result::kFailed;
+        }
+        if (!release_present(display)) return Result::kFailed;
+        if (t.preserve && t.count != ((r.w + kWindow - 1) / kWindow) * ((r.h + kWindow - 1) / kWindow))
+            return Result::kDeclined;
         ScreenMap screen{device};
         CopyBatch batch{{device}};
         // Every back-buffer window is either a PP render or the original
@@ -258,7 +374,15 @@ Result present_tiles(FbDev* display, uintptr_t start, uint32_t pitch, const P::R
         }
         return Result::kSubmitted;
     }
-    return Result::kDeclined;
+    return release_present(display) ? Result::kDeclined : Result::kFailed;
+}
+
+Result present_tiles(FbDev* display, uintptr_t start, uint32_t pitch, const P::Rect& r) {
+    return show_tiles(display, start, pitch, r, false);
+}
+
+Result post_tiles(FbDev* display, uintptr_t start, uint32_t pitch, const P::Rect& r) {
+    return show_tiles(display, start, pitch, r, true);
 }
 
 // Use existing scratch planes as the source and a padded destination.

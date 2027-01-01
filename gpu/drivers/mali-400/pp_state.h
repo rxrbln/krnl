@@ -140,6 +140,20 @@ inline uint32_t encode_uniform_count(uint32_t bytes) {
     return lb > 0xFu ? 0xFu : lb;
 }
 
+// Fixed-function GL stores the rounded UNORM8 alpha reference as a float.
+// Read it for each draw, since changing glAlphaFunc's reference reuses the shader.
+inline bool alpha_reference(const CompiledFragment& fs, const gpu::pipe::State& st, uint8_t& ref) {
+    ref = 0;
+    if (fs.alpha_func == abi::PipeCompare::kAlways) return true;
+    const auto& cb = st.cb[gpu::pipe::kStageFs][0];
+    if (!cb.cpu || fs.alpha_word >= cb.bytes / 4u) return false;
+    const auto bits = abi::rd_le32(cb.cpu + fs.alpha_word * 4u);
+    const float f = __builtin_bit_cast(float, bits);
+    if (!(f >= 0.0f && f <= 255.0f) || float(uint8_t(f)) != f) return false;
+    ref = uint8_t(f);
+    return true;
+}
+
 struct RenderStateConfig {
     gpu::pipe::Blend blend{};
     float            blend_color[4]{};
@@ -153,18 +167,21 @@ struct RenderStateConfig {
     uint32_t         uniform_bytes = 0u;
     uint32_t         tex_ptrs_va = 0u;
     uint32_t         sampler_count = 0u;
+    abi::PipeCompare alpha_func = abi::PipeCompare::kAlways;
+    uint8_t          alpha_ref = 0;
     bool             uses_discard = false;
 };
 
 // Pack all 16 little-endian words of a Mali-400 PP Render State Descriptor.
 inline bool pack_render_state(const RenderStateConfig& c, uint32_t state_le[16]) {
+    if (c.sampler_count > kMaxTextures || (c.sampler_count && !c.tex_ptrs_va)) return false;
     uint32_t bw[3]{};
     if (!pack_blend_words(c.blend, c.blend_color, bw)) return false;
 
     const bool has_uniforms = (c.uniform_bytes > 0u && c.uniform_ptrs_va != 0u);
     const bool has_samplers = (c.sampler_count > 0u && c.tex_ptrs_va != 0u);
-    const bool early_z = !c.uses_discard;
-    const bool pixel_kill = !c.blend.enable && (c.blend.color_mask == 0xFu) && !c.uses_discard;
+    const bool early_z = !c.uses_discard && c.alpha_func == abi::PipeCompare::kAlways;
+    const bool pixel_kill = !c.blend.enable && (c.blend.color_mask == 0xFu) && early_z;
     const uint32_t var_stride_qwords = (c.varying_count * 16u) / 8u;
 
     uint32_t w[16]{};
@@ -175,8 +192,8 @@ inline bool pack_render_state(const RenderStateConfig& c, uint32_t state_le[16])
     w[4] = 0xFFFF0000u; // viewport near=0, far=1 (UNORM16)
     w[5] = 7u;          // stencil front ALWAYS
     w[6] = 7u;          // stencil back ALWAYS
-    w[7] = 0u;
-    w[8] = 0xF000u | (2u << 10) | 7u; // sample_mask=0xF, draw_mode=Triangles(2), alpha_test=ALWAYS(7)
+    w[7] = uint32_t(c.alpha_ref) << 16;
+    w[8] = 0xF000u | (2u << 10) | uint32_t(c.alpha_func); // sample_mask=0xF, draw_mode=Triangles(2)
     w[9] = (c.shader_va & ~31u) | (c.first_instr_words & 31u);
     w[10] = 0u; // all varyings Vec4 FP32 (0)
     w[11] = has_uniforms ? ((c.uniform_ptrs_va & ~15u) | encode_uniform_count(c.uniform_bytes)) : 0u;
@@ -236,6 +253,25 @@ inline void pack_texture_desc(uint32_t desc_le[16], uint32_t tex_va, uint32_t wi
     w[7] = tex_va >> 8;
 
     for (unsigned i = 0; i < 16u; ++i) desc_le[i] = abi::cpu_to_le32(w[i]);
+}
+
+// Interleave the low four bits of (x XOR y) and y within a 16x16 tile.
+constexpr unsigned tile_index(unsigned x, unsigned y) {
+    auto spread = [](unsigned n) {
+        n = (n | (n << 2)) & 0x33u;
+        return (n | (n << 1)) & 0x55u;
+    };
+    return spread(x ^ y) | (spread(y) << 1);
+}
+
+// Each mip address occupies 26 bits beginning at descriptor bit 222.
+// The level-zero address is already installed by pack_texture_desc.
+inline void mip_address(uint32_t desc[16], unsigned level, uint32_t va) {
+    const unsigned bit = 222u + level * 26u;
+    const unsigned word = bit / 32u, shift = bit % 32u;
+    const uint32_t addr = va >> 6;
+    desc[word] |= abi::cpu_to_le32(addr << shift);
+    if (shift > 6u) desc[word + 1] |= abi::cpu_to_le32(addr >> (32u - shift));
 }
 
 } // namespace fb::pp

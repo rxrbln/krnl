@@ -7,7 +7,9 @@
 // offsets in the driver's private address space, independent of client BOs.
 struct VertexJob {
     static constexpr uint32_t kBase = kGpuVa + (16u << 20);
-    static constexpr unsigned kDraws = 16, kBanks = 4;
+    // GP descriptors share a fixed DMA window with shader code and indices.
+    // Further textured draws can still join using the shared CPU vertex path.
+    static constexpr unsigned kDraws = kMaxPpDraws, kBanks = 4;
     static constexpr unsigned kCapacity = kDmaSize / 16;
     static constexpr uint32_t kPosition = kBase + kDmaSize, kColorOut = kPosition + kDmaSize;
     static constexpr uint32_t kInputs = kColorOut + kDmaSize;
@@ -16,11 +18,10 @@ struct VertexJob {
         alignas(kPageBytes) uint32_t table[kPageBytes / 4];
         // One active frame at a time. Keep its page tables inaccessible as data.
         alignas(kPageBytes) uint32_t scanout[2 * kPageBytes / 4];
-        alignas(64) PlbuCommand vs[kDraws * 10];
-        alignas(64) uint32_t attributes[kDraws][32];
-        alignas(64) uint32_t outputs[kDraws][16];
-        alignas(64) uint32_t programs[kDraws][512][4];
-        alignas(64) uint32_t uniforms[kDraws][1024];
+        alignas(64) PlbuCommand vs[kDraws * 9];
+        // Code and uniforms grow from the front, descriptors from the back.
+        // Keep room for sixteen maximum-size draws or many smaller ones.
+        alignas(64) uint32_t shader[16 * (512 * 4 + 1024 + 32 + 16)];
         alignas(64) uint16_t elements[kCapacity];
     };
     static_assert(sizeof(Memory) <= kDmaSize);
@@ -87,7 +88,18 @@ struct VertexJob {
         return true;
     }
 
-    void clear() { draws = bytes = commands = vertices = indices = 0; }
+    unsigned used = 0;
+    static unsigned aligned(unsigned n) { return (n + 15u) & ~15u; }
+    static constexpr unsigned attribute_offset(unsigned draw) {
+        return sizeof(Memory::shader) / 4 - 48 * (draw + 1);
+    }
+    uint32_t* outputs(unsigned draw) const { return mem->shader + attribute_offset(draw) + 32; }
+    bool fits(const gp::Compiler& c) const {
+        return draws < kDraws && used + aligned(c.nwords) + aligned(c.program.count * 4) <= attribute_offset(draws);
+    }
+
+    bool transformed = false;
+    void clear() { transformed = false; used = draws = bytes = commands = vertices = indices = 0; }
 
     void emit(uint32_t value, uint32_t command) {
         mem->vs[commands++] = {cpu_to_le32(value), cpu_to_le32(command)};
@@ -97,10 +109,12 @@ struct VertexJob {
         return kBase + (reinterpret_cast<uintptr_t>(field) - reinterpret_cast<uintptr_t>(mem));
     }
 
-    void append(const gp::Program& program, const uint32_t* uniforms, unsigned nwords,
+    uint32_t append(const gp::Program& program, const uint32_t* uniforms, unsigned nwords,
                 const float* data, unsigned attribs, unsigned count,
-                unsigned nvars = 1, uint32_t var_base = kColorOut) {
-        auto* attrs = mem->attributes[draws];
+                unsigned nvars = 1, uint32_t var_base = kColorOut, uint32_t pos_base = kPosition,
+                uint32_t code_va = 0) {
+        transformed = false;
+        auto* attrs = mem->shader + attribute_offset(draws);
         const unsigned stride = 16 * attribs;
         for (unsigned i = 0; i < attribs; ++i) {
             attrs[2 * i] = cpu_to_le32(kInputs + bytes + 16 * i);
@@ -122,22 +136,27 @@ struct VertexJob {
             bytes += n;
             left -= n;
         }
-        auto* out = mem->outputs[draws];
-        out[0] = cpu_to_le32(kPosition + 16 * vertices);
+        auto* out = outputs(draws);
+        out[0] = cpu_to_le32(pos_base + 16 * vertices);
         out[1] = cpu_to_le32(0x8020);
         const uint32_t vstride = nvars * 16u;
         for (unsigned vi = 0; vi < nvars; ++vi) {
             out[2 + 2 * vi] = cpu_to_le32(var_base + vertices * vstride + vi * 16u);
             out[3 + 2 * vi] = cpu_to_le32((vstride << 11) | 3u);
         }
-        auto* u = mem->uniforms[draws];
+        auto* u = mem->shader + used;
+        used += aligned(nwords);
         for (unsigned i = 0; i < nwords; ++i) u[i] = cpu_to_le32(uniforms[i]);
-        auto* code = mem->programs[draws];
-        __builtin_memcpy(code, program.words, program.count * 16);
+        if (!code_va) {
+            auto* code = mem->shader + used;
+            used += aligned(program.count * 4);
+            __builtin_memcpy(code, program.words, program.count * 16);
+            code_va = va(code);
+        }
         emit(va(u), 0x30000000u | (((nwords + 3) / 4) << 16));
-        emit(va(code), 0x40000000u | (program.count << 16));
+        emit(code_va, 0x40000000u | (program.count << 16));
         emit((program.prefetch << 20) | ((program.count - 1) << 10), 0x10000040u);
-        emit(0x100u | ((attribs - 1) << 24), 0x10000042u);
+        emit((nvars << 8) | ((attribs - 1) << 24), 0x10000042u);
         emit(3, 0x10000041u);
         emit(va(attrs), 0x20000000u | (attribs << 17));
         emit(va(out), 0x20000008u | ((1u + nvars) << 17));
@@ -145,15 +164,25 @@ struct VertexJob {
         emit(0, 0x60000000u);
         ++draws;
         vertices += count;
+        return code_va;
     }
 
-    bool run(Mali400& gpu, Mali400::Batch* batch = nullptr) {
+    void start(Mali400& gpu) {
+        const uint32_t base = va(mem->vs);
+        gpu.write(kGeometry, base);
+        gpu.write(kGeometry + 4, base + commands * sizeof(PlbuCommand));
+        gpu.write(kGpCommand, 1);
+    }
+
+    bool run(Mali400& gpu, Mali400::Batch* batch = nullptr, bool post = false) {
+        if (transformed) return true;
         return gpu.run_job(batch, true, 0, [&] {
             auto& ring = *gpu.io;
-            const uint32_t start = va(mem->vs);
-            gpu.write(kGeometry, start);
-            gpu.write(kGeometry + 4, start + commands * sizeof(PlbuCommand));
-            gpu.write(kGpCommand, 1);
+            start(gpu);
+            if (post && batch) {
+                batch->pending_vs = true;
+                return true;
+            }
             return gpu.complete_job(ring, kGpInterrupt, kGeometryMmu, 1, 0x703e64u) && gpu.flush_l2(ring);
         });
     }
@@ -173,6 +202,17 @@ struct VertexJob {
                     abi::le32_to_cpu(colors[i][k]) != bits(data[i * 8 + 4 + k])) return false;
         if (!ok) return false;
         using namespace gp;
+        // Check the GP output-count register and the interleaved stride
+        // used for smooth texture coordinates alongside a color.
+        if (!code.copy4(varying(2), attr(0))) return false;
+        append(code, zero, 4, data, 2, 3, 2);
+        const bool interleaved = run(gpu);
+        clear();
+        if (!interleaved) return false;
+        for (unsigned i = 0; i < 3; ++i)
+            for (unsigned k = 0; k < 4; ++k)
+                if (abi::le32_to_cpu(colors[2 * i][k]) != bits(data[i * 8 + 4 + k]) ||
+                    abi::le32_to_cpu(colors[2 * i + 1][k]) != bits(data[i * 8 + k])) return false;
         static Program math;
         if (!math.emit(Op::kRcp, reg(0), uniform(0)) ||
             !math.emit(Op::kRsq, reg(0, 1), uniform(0)) ||

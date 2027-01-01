@@ -3,12 +3,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "mali_internal.h"
+#include "core/util/bc.h"
+#include "core/util/draw_constant.h"
+#include "drivers/common/window_mailbox.h"
+#include "core/util/range_heap.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace fb::mali {
 
 VertexJob vertex{};
 ColorClear color_clear{};
 PpAux pp_aux{};
+static PpAux spare;
 
 namespace {
 
@@ -101,15 +109,277 @@ inline uint8_t swz_byte(const uint8_t rgba[4], uint8_t sel) {
     }
 }
 
-bool prepare_custom_pp(bool write_z, bool from_gp = false) {
+// Validate every source and destination before committing a draw. A
+// null descriptor walks the same layout without touching GPU memory.
+bool texture(const P::Texture& t, const P::Sampler& samp, uint32_t& off, uint32_t* desc,
+             uint8_t* backing = nullptr, uint32_t va = PpAux::kTexDataVa, bool descriptor_only = false,
+             bool large = false, uint8_t* const* banks = nullptr) {
+    using F = abi::PipeFmt;
+    const bool bc = t.fmt == F::kBc1Unorm || t.fmt == F::kBc2Unorm || t.fmt == F::kBc3Unorm;
+    const auto& fi = P::fmt_info(t.fmt);
+    uint8_t zero[8]{}, pixel[4]{};
+    if (!t.mem.vram || !t.width || !t.height || t.width > 1024 || t.height > 1024 ||
+        t.base_level || !t.levels || t.tiling || samp.compare != abi::kPipeNone || samp.max_aniso > 1 ||
+        t.fmt == F::kR8G8B8A8Srgb || t.fmt == F::kB8G8R8A8Srgb ||
+        (!bc && !unpack_texel_rgba8(t.fmt, zero, pixel))) return false;
+    const uint32_t last = samp.mip == abi::PipeMipFilter::kNone ? 0 :
+                          (t.max_level < t.levels ? t.max_level : t.levels - 1);
+    if (last > 10 || (last && (samp.min_lod > 0 || samp.max_lod < float(last) || samp.lod_bias != 0))) return false;
+    const bool opaque = t.swizzle[3] == abi::kPipeSwz1;
+    const bool direct = (t.fmt == F::kB8G8R8A8Unorm || t.fmt == F::kR8G8B8A8Unorm) &&
+                        t.swizzle[0] == 0 && t.swizzle[1] == 1 && t.swizzle[2] == 2 &&
+                        (t.swizzle[3] == 3 || opaque);
+    if (large && (!direct || !t.content_version || last || off || (desc && !banks))) return false;
+    const uint32_t block = bc ? 4u : 1u, bytes = bc ? gpu::bc::block_bytes(t.fmt) : fi.bytes;
+    for (uint32_t l = 0; l <= last; ++l) {
+        const uint32_t w = t.width >> l ? t.width >> l : 1, h = t.height >> l ? t.height >> l : 1;
+        const uint32_t pitch = (w * 4u + 63u) & ~63u;
+        off = (off + 255u) & ~255u;
+        const uint32_t rows = last ? (h + 15u) & ~15u : h;
+        // The split backing only handles whole linear rows in each bank.
+        if (large) {
+            if (PpAux::kTexMaxBytes % pitch || pitch * rows > 4 * PpAux::kTexMaxBytes) return false;
+        } else if (off + pitch * rows > PpAux::kTexMaxBytes) return false;
+        const uint32_t src_pitch = P::linear_pitch(t, l);
+        const uint64_t src_off = P::linear_offset(t, l, t.first_layer);
+        const uint32_t row_bytes = ((w + block - 1) / block) * bytes;
+        if (src_pitch < row_bytes || src_off > t.mem.size ||
+            uint64_t((h - 1) / block) * src_pitch + row_bytes > t.mem.size - src_off) return false;
+        if (desc) {
+            const auto* src = reinterpret_cast<const uint8_t*>(uintptr_t(t.mem.vram)) + src_off;
+            if (!l) {
+                pp::pack_texture_desc(desc, va + off, w, h, pitch, samp, !direct || t.fmt == F::kR8G8B8A8Unorm);
+                if (last) {
+                    desc[0] &= cpu_to_le32(0xffffu);
+                    desc[1] |= cpu_to_le32(last << 24);
+                    desc[2] &= cpu_to_le32(~(1u << 8));
+                    desc[6] |= cpu_to_le32(3u << 13);
+                }
+                if (last && samp.mip == abi::PipeMipFilter::kLinear) desc[2] |= cpu_to_le32(3u << 9);
+            } else pp::mip_address(desc, l, va + off);
+            if (descriptor_only) {
+                off += pitch * rows;
+                continue;
+            }
+            auto* dst = (backing ? backing : pp_aux.tex_data) + off;
+            if (!last && direct) {
+                for (unsigned y = 0; y < h; ++y) {
+                    const unsigned start = y * pitch;
+                    auto* out = large ? banks[start / PpAux::kTexMaxBytes] + (start % PpAux::kTexMaxBytes) : dst + start;
+                    const auto* row = src + y * src_pitch;
+                    if (!opaque) __builtin_memcpy(out, row, w * 4u);
+                    else for (unsigned x = 0; x < w; ++x)
+                        abi::wr_le32(out + x * 4, abi::rd_le32(row + x * 4) | 0xff000000u);
+                }
+            } else {
+                // The PP walks mipmapped levels in U-interleaved 16x16 tiles.
+                // Build each tile in cached memory before writing the DMA window.
+                alignas(64) uint32_t tile[256];
+                for (unsigned ty = 0; ty < h; ty += 16) {
+                    for (unsigned tx = 0; tx < w; tx += 16) {
+                        const unsigned th = h - ty < 16 ? h - ty : 16, tw = w - tx < 16 ? w - tx : 16;
+                        if (th != 16 || tw != 16) __builtin_memset(tile, 0, sizeof(tile));
+                        if (direct) {
+                            // U-interleaving is separable by XOR. Compute the
+                            // row component only once for a full scanline.
+                            for (unsigned y = 0; y < th; ++y) {
+                                const auto* row = src + (ty + y) * src_pitch + tx * 4;
+                                const unsigned a = pp::tile_index(0, y);
+                                const auto mask = opaque ? 0xff000000u : 0u;
+                                for (unsigned x = 0; x < tw; ++x)
+                                    tile[a ^ pp::tile_index(x, 0)] = cpu_to_le32(abi::rd_le32(row + x * 4) | mask);
+                            }
+                            __builtin_memcpy(dst + ty * pitch + tx * 64, tile, sizeof(tile));
+                            continue;
+                        }
+                        for (unsigned y = 0; y < th; y += block) {
+                            const auto* row = src + ((ty + y) / block) * src_pitch;
+                            for (unsigned x = 0; x < tw; x += block) {
+                                uint8_t raw[64];
+                                const auto* p = row + ((tx + x) / block) * bytes;
+                                if (bc) gpu::bc::decode(t.fmt, p, raw);
+                                else unpack_texel_rgba8(t.fmt, p, raw);
+                                for (unsigned j = 0; j < block && y + j < th; ++j) {
+                                    for (unsigned k = 0; k < block && x + k < tw; ++k) {
+                                        auto& word = tile[last ? pp::tile_index(x + k, y + j) : 16 * (y + j) + x + k];
+                                        const auto* in = raw + (j * block + k) * 4;
+                                        for (unsigned c = 0; c < 4; ++c)
+                                            reinterpret_cast<uint8_t*>(&word)[c] = swz_byte(in, t.swizzle[c]);
+                                    }
+                                }
+                            }
+                        }
+                        if (last) __builtin_memcpy(dst + ty * pitch + tx * 64, tile, sizeof(tile));
+                        else for (unsigned y = 0; y < th; ++y)
+                            __builtin_memcpy(dst + (ty + y) * pitch + tx * 4, tile + y * 16, tw * 4);
+                    }
+                }
+            }
+        }
+        off += pitch * rows;
+    }
+    return true;
+}
+
+// Share the 4 MiB resident aperture between small sprites, wall textures
+// and complete mip chains. Allocate backing in reclaimable DMA windows.
+// A draw pins its ranges until every tile in this pass has finished.
+struct TextureWindow {
+    static constexpr unsigned kBase = PpAux::kResidentVa;
+    static constexpr unsigned kSize = PpAux::kTexMaxBytes;
+    static_assert(kSize <= abi::kDmaAllocMaxPages * kPageBytes);
+    gpu::RangeHeap heap;
+    uint8_t* dma = nullptr;
+
+    static void set_mapping(unsigned base, uint32_t first_pte) {
+        auto* entries = pp_aux.mem->resident + (base - kBase) / kPageBytes;
+        for (unsigned off = 0; off < kSize; off += kPageBytes)
+            entries[off / kPageBytes] = first_pte ? cpu_to_le32(first_pte + off) : 0;
+        spare.resident_stale = true;
+    }
+
+    bool ensure(unsigned base) {
+        if (dma) return true;
+        uint64_t pa = 0, ptr = 0;
+        if (!heap.init(base, kSize) || !Mali400::allocate_window(*device.io, pa, ptr, kSize)) return false;
+        dma = reinterpret_cast<uint8_t*>(uintptr_t(ptr));
+        set_mapping(base, uint32_t(pa) | 7u);
+        return true;
+    }
+};
+TextureWindow tex_windows[PpAux::kResidentTables * (4u << 20) / TextureWindow::kSize];
+
+struct ResidentTexture {
+    P::Texture tex;
+    P::Sampler sampler;
+    gpu::Vec<uint8_t> snapshot;
+    uint32_t addr = 0, bytes = 0;
+    uint32_t descriptor[16]{};
+    uint64_t age = 0;
+    bool pending = false, reading = false;
+
+    unsigned window() const { return (addr - TextureWindow::kBase) / TextureWindow::kSize; }
+    void release() {
+        if (addr) tex_windows[window()].heap.release(addr, bytes);
+        addr = 0;
+        age = 0;
+        snapshot.reset();
+    }
+};
+ResidentTexture resident[192];
+uint64_t texture_age, texture_hits, texture_fills, texture_version_hits, staged_bytes;
+
+bool snapshot_texture(const P::Texture& t, const P::Sampler& samp, uint32_t* desc) {
+    if (!pass.custom_pp || !t.mem.size || (!t.content_version && (t.mem.size < 4096 || t.mem.size > TextureWindow::kSize))) return false;
+    const auto* src = reinterpret_cast<const uint8_t*>(uintptr_t(t.mem.vram));
+    ResidentTexture* victim = nullptr;
+    for (auto& e : resident) {
+        if (e.age && e.tex.mem.vram == t.mem.vram && e.tex.content_version == t.content_version &&
+            !__builtin_memcmp(&e.tex, &t, sizeof(t)) &&
+            (e.sampler.mip == abi::PipeMipFilter::kNone) == (samp.mip == abi::PipeMipFilter::kNone) &&
+            (t.content_version || !__builtin_memcmp(e.snapshot.data(), src, t.mem.size))) {
+            // Wrapping/filtering only changes the descriptor. Linear and
+            // mipmapped views use different underlying tile layouts.
+            if (__builtin_memcmp(&e.sampler, &samp, sizeof(samp))) {
+                uint32_t bytes = 0;
+                if (!texture(t, samp, bytes, e.descriptor, nullptr, e.addr, true)) return false;
+                e.sampler = samp;
+            }
+            __builtin_memcpy(desc, e.descriptor, sizeof(e.descriptor));
+            e.age = ++texture_age;
+            e.pending = true;
+            ++texture_hits;
+            if (t.content_version) ++texture_version_hits;
+            return true;
+        }
+        if (!e.pending && !e.reading && (!victim || e.age < victim->age)) victim = &e;
+    }
+    uint32_t bytes = 0;
+    if (!victim || !texture(t, samp, bytes, nullptr) || bytes > TextureWindow::kSize) return false;
+    victim->release();
+    auto& e = *victim;
+    // Preserve pending ranges even on a lightmap update or memory pressure.
+    // If all space is pinned, the ordinary per-pass upload is still available.
+    for (;;) {
+        unsigned base = TextureWindow::kBase;
+        for (auto& w : tex_windows) {
+            if (!w.ensure(base)) break;
+            e.addr = static_cast<uint32_t>(w.heap.alloc(bytes, 256));
+            if (e.addr) break;
+            base += TextureWindow::kSize;
+        }
+        if (e.addr) break;
+        ResidentTexture* oldest = nullptr;
+        for (auto& r : resident) {
+            if (r.age && !r.pending && !r.reading && (!oldest || r.age < oldest->age)) oldest = &r;
+        }
+        if (!oldest) return false;
+        oldest->release();
+    }
+    e.bytes = bytes;
+    auto copy = t;
+    if (!t.content_version) {
+        // Externally writable storage has no reliable invalidation event.
+        // Tile exactly the bytes we keep for the next comparison.
+        if (!e.snapshot.append(src, t.mem.size)) { e.release(); return false; }
+        copy.mem.vram = uintptr_t(e.snapshot.data());
+    }
+    auto* dst = tex_windows[e.window()].dma + (e.addr - TextureWindow::kBase) % TextureWindow::kSize;
+    bytes = 0;
+    if (!texture(copy, samp, bytes, e.descriptor, dst, e.addr)) { e.release(); return false; }
+    __builtin_memcpy(desc, e.descriptor, sizeof(e.descriptor));
+    e.tex = t;
+    e.sampler = samp;
+    e.age = ++texture_age;
+    e.pending = true;
+    ++texture_fills;
+    return true;
+}
+
+#include "large_texture.h"
+
+bool collect_fs_uniforms_and_tex(const P::State& host_st, const pp::CompiledFragment& fs,
+                                 uint16_t fp16_u[pp::kMaxUniformVec4s * 4],
+                                 P::Texture bound_tex[pp::kMaxTextures],
+                                 P::Sampler bound_samp[pp::kMaxTextures], unsigned* large = nullptr) {
+    for (uint8_t i = 0u; i < fs.uniform_vec4s; ++i) {
+        const auto& u = fs.uniforms[i];
+        if (u.buf >= P::kMaxCbufs) return false;
+        const auto& cb = host_st.cb[P::kStageFs][u.buf];
+        const auto* base = cb.cpu ? cb.cpu : gpu::sw::mem_at(static_cast<const uint8_t*>(nullptr), cb.mem.vram);
+        const uint64_t sz = cb.cpu || (cb.bytes && cb.bytes < cb.mem.size) ? cb.bytes : cb.mem.size;
+        if (!base || uint64_t(u.vec4_index) * 16u + 16u > sz) return false;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            fp16_u[i * 4u + k] = pp::f32_bits_to_f16(abi::rd_le32(base + uint64_t(u.vec4_index) * 16u + k * 4u));
+        }
+    }
+    uint32_t offset = 0;
+    for (uint8_t i = 0u; i < fs.texture_count; ++i) {
+        const uint8_t unit = fs.tex_units[i];
+        if (unit >= P::kMaxUnits || !host_st.tex[P::kStageFs][unit].bound()) return false;
+        const auto& tb = host_st.tex[P::kStageFs][unit];
+        if (tb.tex.target != abi::PipeTexTarget::k2D || tb.tex.driver_layout || tb.tex.driver_zs ||
+            tb.tex.samples != 1u) return false;
+        uint32_t next = offset;
+        if (texture(tb.tex, tb.samp, next, nullptr)) offset = next;
+        else {
+            uint32_t size = 0;
+            if (!large || !texture(tb.tex, tb.samp, size, nullptr, nullptr, 0, false, true) ||
+                size <= PpAux::kTexMaxBytes) return false;
+            *large |= 1u << i;
+        }
+        bound_tex[i] = tb.tex;
+        bound_samp[i] = tb.samp;
+    }
+    return true;
+}
+
+bool prepare_custom_pp(const pp::CompiledFragment& fs, bool write_z, bool from_gp, unsigned first = 0,
+                       const unsigned* large = nullptr) {
     if (!pp_aux.ensure(device)) return false;
-    auto& m = *pp_aux.mem;
-    const auto& fs = pass.fs;
+    auto& m = pp_aux.mem->states[pass.draws];
 
-    // 1. Upload compiled PP VLIW shader words
-    __builtin_memcpy(m.shader, fs.program.words, fs.program.word_count * sizeof(uint32_t));
-
-    // 2. Upload FP16 uniforms and pointer table
+    // Upload FP16 uniforms and pointer table
     const uint32_t uni_bytes = uint32_t(fs.uniform_vec4s) * 8u;
     if (uni_bytes) {
         for (uint32_t i = 0u; i < uint32_t(fs.uniform_vec4s) * 4u; ++i) {
@@ -118,51 +388,37 @@ bool prepare_custom_pp(bool write_z, bool from_gp = false) {
         m.uniform_ptrs[0] = cpu_to_le32(pp_aux.va(m.uniforms));
     }
 
-    // 3. Upload bound 2D textures & pack Texture Descriptors
-    uint32_t tex_off = 0u;
-    for (uint32_t i = 0u; i < pass.tex_count; ++i) {
-        const auto& t = pass.tex[i];
-        const auto& s = pass.samp[i];
-        const uint32_t pitch = (t.width * 4u + 15u) & ~15u;
-        const uint32_t bytes = pitch * t.height;
-        tex_off = (tex_off + 255u) & ~255u;
-        if (tex_off + bytes > PpAux::kTexMaxBytes) return false;
-
-        const uint8_t* src_base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(t.mem.vram));
-        const uint32_t src_pitch = P::linear_pitch(t, t.base_level);
-        const uint64_t src_off = P::linear_offset(t, t.base_level, t.first_layer);
-        const auto& fi = P::fmt_info(t.fmt);
-        if (fi.compressed || !fi.bytes) return false;
-        if (src_off + uint64_t(t.height - 1u) * src_pitch + uint64_t(t.width) * fi.bytes > t.mem.size) {
-            return false;
-        }
-
-        uint8_t* dst = pp_aux.tex_data + tex_off;
-        for (uint32_t y = 0u; y < t.height; ++y) {
-            const uint8_t* srow = src_base + src_off + uint64_t(y) * src_pitch;
-            uint8_t* drow = dst + uint64_t(y) * pitch;
-            for (uint32_t x = 0u; x < t.width; ++x) {
-                uint8_t raw[4]{};
-                if (!unpack_texel_rgba8(t.fmt, srow + uint64_t(x) * fi.bytes, raw)) return false;
-                for (uint32_t c = 0u; c < 4u; ++c) drow[x * 4u + c] = swz_byte(raw, t.swizzle[c]);
-            }
-        }
-
-        pp::pack_texture_desc(m.tex_descs[i], PpAux::kTexDataVa + tex_off, t.width, t.height, pitch, s, true);
+    uint32_t offset = pass.texture_bytes;
+    auto* backing = pass.bank ? pp_aux.extra[pass.bank - 1] : pp_aux.tex_data;
+    const uint32_t base_tex = pass.bank ? PpAux::kExtraVa + (pass.bank - 1) * PpAux::kTexMaxBytes : PpAux::kTexDataVa;
+    for (unsigned i = 0; i < pass.tex_count; ++i) {
+        if (large && large[i]) {
+            const auto& t = pass.tex[i];
+            pp::pack_texture_desc(m.tex_descs[i], large[i], t.width, t.height, (4u * t.width + 63u) & ~63u,
+                                  pass.samp[i], t.fmt == abi::PipeFmt::kR8G8B8A8Unorm);
+        } else if (!snapshot_texture(pass.tex[i], pass.samp[i], m.tex_descs[i]) &&
+            !texture(pass.tex[i], pass.samp[i], offset, m.tex_descs[i], backing, base_tex)) return false;
         m.tex_ptrs[i] = cpu_to_le32(pp_aux.va(m.tex_descs[i]));
-        tex_off += bytes;
     }
 
-    // 4. Pack per-vertex multi-varyings into PpAux::varyings (when vertex shading ran on CPU;
+    staged_bytes += offset - pass.texture_bytes;
+    pass.texture_bytes = offset;
+    const unsigned base = first * pp::kMaxVaryings * 16u;
+    // Pack per-vertex multi-varyings into PpAux::varyings (when vertex shading ran on CPU;
     //    when from_gp == true, the GP writes interleaved varyings directly to PpAux::kVaryingVa)
     const uint32_t nvars = fs.varying_count;
+    bool white = fs.white_words && !from_gp && !pass.batch.vertices.empty();
     if (!from_gp && nvars > 0u) {
         const uint32_t vcount = static_cast<uint32_t>(pass.batch.vertices.size());
         const uint32_t stride = nvars * 16u;
         for (uint32_t i = 0u; i < vcount; ++i) {
             const Vertex& v = pass.batch.vertices[i];
-            uint8_t* dst = pp_aux.varyings + uint64_t(i) * stride;
-            for (uint32_t k = 0u; k < 4u; ++k) abi::wr_le32(dst + k * 4u, bits(v.value[k]));
+            uint8_t* dst = pp_aux.varyings + base + uint64_t(i) * stride;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const auto lane = bits(v.value[k]);
+                white &= lane == bits(1.0f);
+                abi::wr_le32(dst + k * 4u, lane);
+            }
             for (uint32_t vi = 1u; vi < nvars; ++vi) {
                 const float* ex = pass.batch.extra.data() + (i * (nvars - 1u) + (vi - 1u)) * 4u;
                 for (uint32_t k = 0u; k < 4u; ++k) abi::wr_le32(dst + vi * 16u + k * 4u, bits(ex[k]));
@@ -170,16 +426,24 @@ bool prepare_custom_pp(bool write_z, bool from_gp = false) {
         }
     }
 
-    // 5. Pack 64-byte PP Render State Descriptor
+    // Upload the selected shader and pack its 64-byte PP render state.
     pp::RenderStateConfig rsc{};
     rsc.blend = pass.blend;
+    rsc.alpha_func = fs.alpha_func;
+    rsc.alpha_ref = pass.alpha_ref;
     for (unsigned k = 0; k < 4u; ++k) rsc.blend_color[k] = pass.blend_color[k];
     rsc.depth_func = pass.compare;
     rsc.depth_write = write_z;
-    rsc.shader_va = pp_aux.va(m.shader);
-    rsc.first_instr_words = fs.program.first_instr_words;
+    // Keep each program 64-byte aligned. The white shortcut replaces
+    // the first sample sequence with a shorter one.
+    if (!pass.draws) pass.shader_words = 0;
+    if (pass.shader_words + pp::Program::kMaxWords > PpAux::kShaderWords) return false;
+    auto* shader = pp_aux.mem->shaders + pass.shader_words;
+    rsc.shader_va = pp_aux.va(shader);
+    rsc.first_instr_words = fs.upload(shader, white && fs.white_words <= fs.after_sample);
+    pass.shader_words += (fs.program.word_count + 15u) & ~15u;
     rsc.varying_count = nvars;
-    rsc.varyings_va = nvars ? PpAux::kVaryingVa : 0u;
+    rsc.varyings_va = nvars ? PpAux::kVaryingVa + base : 0u;
     rsc.uniform_ptrs_va = uni_bytes ? pp_aux.va(m.uniform_ptrs) : 0u;
     rsc.uniform_bytes = uni_bytes;
     rsc.tex_ptrs_va = pass.tex_count ? pp_aux.va(m.tex_ptrs) : 0u;
@@ -233,6 +497,16 @@ void pp_shader_destroy(FbDev*, P::Shader* ptr) {
 }
 
 
+// Uncached tile reads are latency bound. Issue a whole cache line at a
+// time and leave only a short final span to the general memory routine.
+static void copy_span(uint8_t* dst, const uint8_t* src, unsigned bytes) {
+#if defined(__aarch64__)
+    for (; bytes >= 64; bytes -= 64, dst += 64, src += 64)
+        vst1q_u8_x4(dst, vld1q_u8_x4(src));
+#endif
+    if (bytes) __builtin_memcpy(dst, src, bytes);
+}
+
 // Host surfaces can be scanout memory or ordinary server allocations with
 // no DMA page list. Only transfer the clipped draw region.
 void transfer(const P::Surface& s, uint8_t* dma, const P::Rect& box, uint32_t pitch,
@@ -249,8 +523,8 @@ void transfer(const P::Surface& s, uint8_t* dma, const P::Rect& box, uint32_t pi
             for (unsigned i = y; i < y + kTileSize && i < box.h; ++i) {
                 auto* host = raster32::at(s, box.x + x, box.y + i);
                 auto* tile = dma + i * pitch + 4 * x;
-                if (store) __builtin_memcpy(host, tile, bytes);
-                else __builtin_memcpy(tile, host, bytes);
+                if (store) copy_span(host, tile, bytes);
+                else copy_span(tile, host, bytes);
             }
         }
     }
@@ -286,14 +560,87 @@ bool uniform_stencil(const P::Surface& s, const P::Rect& r, uint32_t& value) {
     return true;
 }
 
+#include "drivers/mali-400/frame.h"
+static bool post_pixels(FbDev*, Mali400::Batch&, bool, P::Mem, P::Mem);
 #include "drivers/mali-400/present.h"
+
+static void rotate_staging() {
+    // Texture uploads change contents, but only allocating or releasing
+    // a window changes its mapping. Never patch the previous PP's live
+    // table. Synchronize it here once it is idle, before making it active.
+    if (spare.resident_stale) {
+        __builtin_memcpy(spare.mem->resident, pp_aux.mem->resident, sizeof(pp_aux.mem->resident));
+        spare.resident_stale = false;
+    }
+    const auto previous = pp_aux;
+    pp_aux = spare;
+    spare = previous;
+}
 
 // The two optional DE2 frames share the uncached DMA pool with retained
 // tiles. Release idle windows before trying to find contiguous frames.
-// Jobs are synchronous here. Never evict a tile with pending contents.
-bool reclaim_tiles(FbDev*) {
+// Finish display writes before reclaiming their backing storage.
+bool reclaim_tiles(FbDev* display) {
+    if (!release_present(display)) return false;
     if (!device.ready || device.halted) return false;
     bool freed = false;
+    // Small allocations made late in a large batch can split a free
+    // display-sized range. Both caches can be rebuilt from the next draw.
+    if (!vertex.draws && !pass.draws && !pass.custom_pp) {
+        for (unsigned i = 1; i < VertexJob::kBanks; ++i) {
+            auto& input = vertex.inputs[i];
+            if (!input || usr::ring_call(*device.io, usr::make_sqe(abi::OpCode::kUnmap, 0,
+                    reinterpret_cast<uintptr_t>(input), kDmaSize, 0, 113))) continue;
+            input = nullptr;
+            vertex.resident.clear();
+            auto* pages = vertex.mem->table + (VertexJob::kInputs - VertexJob::kBase + i * kDmaSize) / kPageBytes;
+            __builtin_memset(pages, 0, sizeof(*pages) * (kDmaSize / kPageBytes));
+            freed = true;
+        }
+        if (frame_map.mem && !usr::ring_call(*device.io, usr::make_sqe(abi::OpCode::kUnmap, 0,
+                reinterpret_cast<uintptr_t>(frame_map.mem), kDmaSize, 0, 113))) {
+            for (unsigned i = 0; i < 8; ++i) device.job->directory[(FrameMap::kColorVa >> 22) + i] = 0;
+            device.job->directory[FrameMap::kStreamVa >> 22] = 0;
+            frame_map.mem = nullptr;
+            frame_map.last_width = frame_map.last_height = 0;
+            freed = true;
+        }
+    }
+    // Large texture batches can occupy eight more MiB than the next
+    // client needs. Drop staging banks only between completed passes.
+    if (pp_aux.mem && !pass.custom_pp && !pass.draws) {
+        // Keep the original allocation. The later bank can divide the
+        // contiguous range needed by a fullscreen display buffer.
+        if (pp_aux.secondary) {
+            rotate_staging();
+            pp_aux.bind(device);
+        }
+        if (spare.secondary) freed |= spare.release_idle(device);
+        for (unsigned i = 0; i < LargeTextures::kSlots; ++i) freed |= large_textures.release(i);
+        for (unsigned i = 0; i < 8; ++i) {
+            auto& bank = pp_aux.extra[i];
+            if (!bank || usr::ring_call(*device.io, usr::make_sqe(abi::OpCode::kUnmap, 0,
+                    reinterpret_cast<uintptr_t>(bank), PpAux::kTexMaxBytes, 0, 113))) continue;
+            bank = nullptr;
+            auto* entries = pp_aux.mem->extra[i / 4] + (i % 4) * (PpAux::kTexMaxBytes / kPageBytes);
+            __builtin_memset(entries, 0, sizeof(*entries) * (PpAux::kTexMaxBytes / kPageBytes));
+            freed = true;
+        }
+        // Retire every cached range before returning its DMA window.
+        for (unsigned i = 0; i < sizeof(tex_windows) / sizeof(tex_windows[0]); ++i) {
+            auto& w = tex_windows[i];
+            if (!w.dma) continue;
+            bool busy = false;
+            for (auto& e : resident) if (e.pending && e.window() == i) busy = true;
+            if (busy || usr::ring_call(*device.io, usr::make_sqe(abi::OpCode::kUnmap, 0,
+                    reinterpret_cast<uintptr_t>(w.dma), TextureWindow::kSize, 0, 113))) continue;
+            for (auto& e : resident) if (e.addr && e.window() == i) e.release();
+            w.heap.reset();
+            w.dma = nullptr;
+            TextureWindow::set_mapping(TextureWindow::kBase + i * TextureWindow::kSize, 0);
+            freed = true;
+        }
+    }
     auto release = [&](auto& slot) {
         if (slot.cpu && !usr::ring_call(*device.io, usr::make_sqe(abi::OpCode::kUnmap, 0,
                 reinterpret_cast<uintptr_t>(slot.cpu), kDmaSize, 0, 113))) {
@@ -305,11 +652,91 @@ bool reclaim_tiles(FbDev*) {
         for (unsigned i = t.count; i < t.slots.size(); ++i) release(t.slots[i]);
     for (unsigned i = depth_cache.count; i < DepthCache::kSlots; ++i) release(depth_cache.slots[i]);
     if (freed) {
-        // Both apertures are rebound by the next job that needs them.
+        // Linear and windowed views may alias the same released slots.
+        frame_map.unmap(FrameMap::kColorVa, FrameMap::kDisplayVa - FrameMap::kColorVa);
         for (unsigned off = DepthCache::kAperture; off < kScreenAperture; off += kPageBytes)
             device.job->table[(off - kGpuVa) / kPageBytes] = 0;
     }
     return freed;
+}
+
+static uint64_t split_state, split_tex, split_resolve, split_limit, split_slice, split_clear, folded_clear, replaced_clear;
+static uint64_t textured, multitex, blended, batches, windows, bin_jobs;
+static uint64_t upload_us, tile_us, copy_us, vertex_us;
+static uint64_t tick() { return usr::clock_us(*device.io); }
+
+// Retained attachments and any display mapping belong to this
+// submission until its pixel processors have retired.
+static unsigned posted_cores;
+static bool posted_display;
+static uint64_t posted_splits;
+static uint64_t posted_frames, posted_at, posted_us;
+static P::Mem posted_color, posted_depth;
+
+static uint64_t concurrent_vs;
+
+bool finish_present(FbDev* display, bool submit_vertices) {
+    if (!posted_cores) return true;
+    posted_us += tick() - posted_at;
+    Mali400::Batch jobs{device, true, posted_cores};
+    posted_cores = 0;
+    if (!frames.active()) display->pipe_finish_present = nullptr;
+    // The preceding PLBU has retired and invalidated L2. Its pixel jobs
+    // read the other staging set. Give the GP its own directory so the
+    // current batch can write positions and varyings outside live PP maps,
+    // including scanout during the preceding frame's final writeback.
+    bool ok = true;
+    if (submit_vertices && pass.draws && vertex.draws &&
+        !(device.read(kPpInterrupt) & 1u)) {
+        auto* dir = pp_aux.mem->gp_directory;
+        dir[VertexJob::kBase >> 22] = device.job->directory[VertexJob::kBase >> 22];
+        dir[PpAux::kBase >> 22] = cpu_to_le32(pp_aux.table_pa | 1u);
+        dma_barrier();
+        ok = device.reset_engines(*device.io, true, 0) && device.set_page_table(*device.io, kGeometryMmu,
+            pp_aux.table_pa + offsetof(PpAux::Memory, gp_directory));
+        if (ok) {
+            vertex.start(device);
+            jobs.pending_vs = true;
+            ++concurrent_vs;
+        }
+    }
+    const bool launched = jobs.pending_vs;
+    if (!jobs.finish() || !ok) {
+        display->hw_info = "mali400-present-failed";
+        device.ready = false;
+        return false;
+    }
+    if (launched) vertex.transformed = true;
+    if (posted_display) frame_map.unmap(FrameMap::kDisplayVa, display->pitch * display->height);
+    for (auto& e : resident) e.reading = false;
+    pp_aux.bind(device);
+    return !posted_display || frames.show(display);
+}
+
+static bool release_present(FbDev* display) {
+    if (!finish_present(display) || !frames.release(display)) return false;
+    display->pipe_finish_present = nullptr;
+    return true;
+}
+
+static bool post_pixels(FbDev* display, Mali400::Batch& jobs, bool present, P::Mem color, P::Mem depth) {
+    // Binning releases GP inputs. Positions, shader data and varyings
+    // stay in the previous staging set until pixel processing completes.
+    // No live directory entries change until finish_present().
+    if (!spare.ensure(device, false)) return jobs.finish() && (!present || frames.show(display));
+    for (auto& e : resident) e.reading = e.pending;
+    rotate_staging();
+    posted_cores = jobs.pending_pp;
+    posted_color = color;
+    posted_depth = depth;
+    jobs.pending_pp = 0;
+    jobs.mapped = false;
+    posted_at = tick();
+    posted_display = present;
+    if (present) ++posted_frames;
+    else ++posted_splits;
+    display->pipe_finish_present = release_present;
+    return true;
 }
 
 void status(FbDev* display, gpu::Vec<char>& out) {
@@ -318,10 +745,47 @@ void status(FbDev* display, gpu::Vec<char>& out) {
         (void)out.append(key, usr::cstr_len(key));
         (void)out.append(buf, usr::append_uint(buf, 0, value));
     };
+    field(" pp_jobs=", device.pixel_jobs);
+    field(" mirrored=", device.mirrored);
+    field(" posted=", posted_frames);
+    field(" posted_splits=", posted_splits);
+    field(" concurrent_vs=", concurrent_vs);
+    field(" window_flips=", frames.flips);
+    field(" window_starts=", frames.starts);
+    field(" window_replaced=", frames.replaced);
+    field(" posted_us=", posted_us);
+    field(" bin_us=", device.bin_us);
+    field(" pixel_us=", device.pixel_us);
+    field(" present_us=", device.present_us);
     field(" pp=", device.cores);
     field(" gp_vs=", vertex_draws);
     field(" host_vs=", host_draws);
     field(" pp_fs=", pp_draws);
+    field(" batches=", batches);
+    field(" state=", split_state);
+    field(" tspace=", split_tex);
+    field(" resolve=", split_resolve);
+    field(" vspace=", split_limit);
+    field(" slice=", split_slice);
+    field(" clear=", split_clear);
+    field(" folded=", folded_clear);
+    field(" replaced=", replaced_clear);
+    field(" delays=", device.delays);
+    field(" windows=", windows);
+    field(" bin_jobs=", bin_jobs);
+    field(" queued=", copy_plan.queued);
+    field(" reused=", copy_plan.hits);
+    field(" upload_us=", upload_us);
+    field(" tile_us=", tile_us);
+    field(" copy_us=", copy_us);
+    field(" vertex_us=", vertex_us);
+    field(" tex_staged_bytes=", staged_bytes);
+    field(" tex_hits=", texture_hits);
+    field(" tex_verified=", texture_version_hits);
+    field(" tex_fills=", texture_fills);
+    field(" pp_tex=", textured);
+    field(" pp_multi=", multitex);
+    field(" pp_blend=", blended);
     field(" pipe_draws=", pipe_draws);
     field(" geo_hits=", vertex.hits);
     field(" geo_uploads=", vertex.uploads);
@@ -332,7 +796,11 @@ void status(FbDev* display, gpu::Vec<char>& out) {
     field(" depth_readbacks=", depth_cache.readbacks);
 }
 
-bool execute(FbDev* display) {
+
+#include "texture_vertex.h"
+
+bool execute(FbDev* display, Writeback* copy, bool continuing) {
+    if (!finish_present(display, true)) return false;
     const auto& batch = pass.batch;
     const auto& box = pass.box;
     const auto& c = pass.color;
@@ -340,12 +808,25 @@ bool execute(FbDev* display) {
     const bool z = zs.valid(), write_z = pass.write_z, rgba = c.fmt == abi::PipeFmt::kR8G8B8A8Unorm;
     const bool cleared = RenderPass::same(c, color_clear.surface) && contains(color_clear.region, box);
     auto& cache = depth_cache;
-    if (z && (cache.count || !RenderPass::same(zs, cache.surface) || !contains(cache.region, box))) cache.store();
-    auto* target = retain_color(c, cleared && contains(batch.clip, color_clear.region));
+
+    const bool private_color = pass.draws && !display->pipe_draw && c.mem.size > kPageBytes &&
+        !overlaps(c.mem, reinterpret_cast<uintptr_t>(display->pixels), display->fb_bytes);
+    auto* target = retain_color(c, cleared && contains(batch.clip, color_clear.region),
+                                private_color ? &batch.clip : nullptr);
     const auto area = target ? target->region : box;
-    const bool native = vertex.draws != 0;
+    // Only reuse depth on the exact window grid which produced it.
+    // A new window must write every tile before it can be sampled.
+    const bool keep_depth = z && private_color && target && contains(cache.region, area) &&
+                            RenderPass::same(zs, cache.surface);
+    if (z && (!RenderPass::same(zs, cache.surface) || !contains(cache.region, area) ||
+              (cache.count && (!keep_depth || !contains(cache.grid, area) || !contains(area, cache.grid)))))
+        cache.store();
+    if (z && cache.surface.valid() && !cache.count) cache.grid = keep_depth ? area : P::Rect{};
+    const bool native = vertex.draws && !pass.draws;
     const bool custom = pass.custom_pp;
-    if (custom && !prepare_custom_pp(write_z, native)) return false;
+    const auto start = tick();
+    if (custom && !pass.draws && !prepare_custom_pp(pass.fs, write_z, native)) return false;
+    upload_us += tick() - start;
     DirectFrame frame;
     const bool direct = native && target && frame.bind(device, *display, c, area);
     if (direct) {
@@ -358,7 +839,123 @@ bool execute(FbDev* display) {
         device.ready = false;
         return false;
     }
+    ++batches;
     bool binned = false;
+    unsigned previous_mask = 0;
+    const bool global = pass.draws && !native && target &&
+                        area.w <= 2048 && area.h <= 1280;
+    // A tiled first draw (e.g. before a depth clear) must not pin the
+    // backing layout forever. Convert once, while the old grid is idle.
+    if (global && target->count && !target->linear && !(area.w % 64) && !(area.h % kTileSize) &&
+        z && keep_depth && !cache.count && frame_map.ensure(device)) {
+        target->store();
+        target->surface = c;
+        target->region = area;
+        target->preserve = true;
+    }
+    // A framebuffer-wide PP stream replaces repeated window submissions.
+    // Keep existing attachments and all ordinary fallback semantics.
+    if (global && area.w && area.h && !(area.w % 64) && !(area.h % kTileSize) &&
+        (!z || (keep_depth && cache.surface.valid())) && (!target->count || target->linear) &&
+        (!z || !cache.count || cache.linear) && frame_map.ensure(device)) {
+        const auto rows = FrameMap::rows(area.w);
+        const auto count = (area.h + rows - 1) / rows;
+        const auto pitch = area.w * 4;
+        if (count <= DepthCache::kSlots && (target->slots.size() >= count || target->slots.resize(count)) &&
+            frame_map.bind(target->slots, count, FrameMap::kColorVa, area) &&
+            (!z || (!write_z && !cache.count) || frame_map.bind(cache.slots, count, FrameMap::kDepthVa, area))) {
+            if (!target->count && target->preserve) {
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto& slot = target->slots[i];
+                    for (unsigned y = 0; y < slot.box.h; ++y)
+                        copy_span(slot.cpu + y * pitch, raster32::at(c, slot.box.x, slot.box.y + y), pitch);
+                }
+            }
+            Commands cmd{device};
+
+            const bool sparse = (target->preserve || target->count) && (!write_z || cache.count);
+            // A full tile stream can write the retained image and the
+            // display from the same PP job. Sparse passes must still copy
+            // the unchanged tiles. Complete all mappings before launch.
+            if (copy && !sparse && copy->start == c.mem.vram && copy->pitch == c.pitch &&
+                copy->rect.x == area.x && copy->rect.y == area.y && copy->rect.w == area.w && copy->rect.h == area.h) {
+                // A sparse update or a software fallback must not keep
+                // allocating and restoring a whole set of scanout frames.
+                const bool seed = !frames.active() && can_seed_frames(*display, area);
+                if (copy->post && frames.acquire(display, area, !seed)) {
+                    display->pipe_finish_present = release_present;
+                    if (seed && !seed_frames(display)) {
+                        display->hw_info = "mali400-scanout-copy-failed";
+                        device.ready = false;
+                        return false;
+                    }
+                }
+                frame_map.map(FrameMap::kDisplayVa, uint32_t(frames.address(display)), display->pitch * display->height, 5);
+                cmd.mirror = FrameMap::kDisplayVa + area.y * display->pitch + area.x * 4;
+                cmd.mirror_pitch = display->pitch;
+            } else copy_plan.prepare(device, area);
+            // Build tile lists and commands while the GP runs. Each CPU
+            // draw writes only its own range in the shared position array.
+            // A shifted window reads back GP positions for CPU rebasing.
+            const bool post_vs = batch.clip.x == area.x && batch.clip.y == area.y;
+            if (vertex.draws && !vertex.run(device, &jobs, post_vs)) {
+                if (cmd.mirror) frame_map.unmap(FrameMap::kDisplayVa, display->pitch * display->height);
+                return false;
+            }
+            frame_map.begin(cmd, area, sparse ? &batch : nullptr);
+            cmd.post = true;
+            cmd.color_va = FrameMap::kColorVa;
+            cmd.depth_va = FrameMap::kDepthVa;
+            cmd.color_pitch = cmd.depth_pitch = pitch;
+            if (target->count || target->preserve) cmd.reload(area.w, area.h, false, rgba, cmd.color_va);
+            if (z && cache.count) cmd.reload(area.w, area.h, true, false, cmd.depth_va);
+            else if (z) cmd.clear_zs = cache.value;
+            for (unsigned i = 0; i < pass.draws; ++i)
+                emit_textured(cmd, i, area);
+            ++windows;
+            ++bin_jobs;
+            const auto job = tick();
+            // On a batch split, prepare the next draw list in the other
+            // staging set while the PP finishes this private attachment.
+            // A split never queues a display flip. A new copy plan still
+            // needs its independent binning job before we retire this pass.
+            const bool defer = cmd.mirror ? copy->post : continuing && !copy_plan.bytes && display->hw_queue_scanout;
+            bool ok = cmd.run(area.w, area.h, write_z, rgba, cleared ? color_clear.rgba : 0, &jobs);
+            if (ok) {
+                if (defer && jobs.pending_pp) ok = post_pixels(display, jobs, cmd.mirror != 0, pass.color.mem, pass.zs.mem);
+                else ok = cmd.mirror ? jobs.finish() : copy_plan.finish(jobs, area);
+            }
+            if (cmd.mirror && !posted_cores) frame_map.unmap(FrameMap::kDisplayVa, display->pitch * display->height);
+            if (!ok) {
+                display->hw_info = "mali400-frame-failed";
+                device.ready = false;
+                return false;
+            }
+            tile_us += tick() - job;
+            if (cmd.mirror) {
+                copy->done = true;
+                ++device.mirrored;
+            }
+            target->linear = true;
+            target->count = count;
+            if (write_z) {
+                cache.linear = true;
+                cache.count = count;
+                for (unsigned i = 0; i < count; ++i) cache.slots[i].pitch = pitch;
+            }
+            return true;
+        }
+    }
+    if (!native && vertex.draws && !vertex.run(device, &jobs)) return false;
+    // Resolve a change of layout before rebinding a smaller window.
+    if (target && target->linear && target->count) {
+        target->store();
+        target->region = area;
+        target->surface = c;
+        target->preserve = true;
+    }
+    if (z && cache.linear && cache.count) cache.store();
+    if (z) cache.linear = false;
     for (unsigned y = 0; y < area.h; y += kWindow) {
         for (unsigned x = 0; x < area.w; x += kWindow) {
             const P::Rect r{area.x + x, area.y + y, area.w - x < kWindow ? area.w - x : kWindow,
@@ -371,17 +968,27 @@ bool execute(FbDev* display) {
                 for (unsigned i = 0; i < h / kTileSize; ++i) coverage.rows[i] = (1u << (w / kTileSize)) - 1;
             } else if (!coverage.mark(batch, r.x, r.y, r.w, r.h)) continue;
             Commands cmd{device};
-            if (target && !target->bind(cmd, r)) {
+            bool reuse = false;
+            if (target && !target->bind(cmd, r, reuse)) {
                 target->store();
                 target = nullptr;
             }
+            const bool previous_z = keep_depth && cache.surface.valid() && cache.rebind(cmd, r);
+            if ((global && target && !target->preserve && !reuse) ||
+                (keep_depth && write_z && !previous_z && cache.surface.valid()))
+                for (unsigned i = 0; i < h / kTileSize; ++i) coverage.rows[i] = (1u << (w / kTileSize)) - 1;
             if (native) cmd.begin(area.w, area.h, nullptr, x, y, w, h);
-            else cmd.begin(w, h, target ? nullptr : &coverage);
-            if (!cleared) {
+            else if (global) cmd.begin(area.w, area.h, &coverage, x, y, w, h);
+            else cmd.begin(w, h, target && !target->preserve && !reuse ? nullptr : &coverage);
+            if (target && (reuse || target->preserve)) {
+                cmd.reload(w, h, false, rgba, kTileAperture);
+            } else if (!target && !cleared) {
                 transfer(c, device.color, r, w * 4, coverage, false);
                 cmd.reload(w, h, false, rgba, kColor, native ? x : 0, native ? y : 0);
             }
-            if (z && (native || cache.surface.valid())) {
+            if (previous_z) {
+                cmd.reload(w, h, true, false, DepthCache::kAperture);
+            } else if (z && (native || cache.surface.valid())) {
                 cmd.clear_zs = cache.value;
                 if (write_z && cache.surface.valid() && !cache.reserve(cmd, r, w * 4, coverage)) cache.store();
             } else if (z) {
@@ -397,29 +1004,49 @@ bool execute(FbDev* display) {
                 cmd.color_va = direct ? DirectFrame::kVa : cmd.color_va - offset;
                 cmd.depth_va -= offset;
                 cmd.reuse_bins = binned && cleared && (!z || cache.surface.valid());
-                if (custom) cmd.draw_pp(vertex.indices, vertex.cull, pp_aux.va(pp_aux.mem->custom_state));
+                if (custom) cmd.draw_pp(vertex.indices, vertex.cull, pp_aux.va(pp_aux.mem->states[0].custom_state),
+                                        VertexJob::kPosition, vertex.va(vertex.mem->elements));
                 else cmd.draw(vertex.indices, pass.compare, write_z, vertex.cull, true);
                 binned = true;
             } else if (custom) {
-                cmd.triangles_pp(batch.vertices.data(), batch.vertices.size(), r.x, r.y,
-                                 pp_aux.va(pp_aux.mem->custom_state));
+                if (global) {
+                    const unsigned offset = (y * w + x) * 4;
+                    cmd.depth_pitch = cmd.color_pitch = w * 4;
+                    cmd.color_va -= offset;
+                    cmd.depth_va -= offset;
+                    cmd.reuse_bins = binned && previous_mask == cmd.reload_mask;
+                    previous_mask = cmd.reload_mask;
+                    binned = true;
+                }
+                if (!cmd.reuse_bins) for (unsigned i = 0; i < (pass.draws ? pass.draws : 1u); ++i) {
+                    const auto& b = pass.bounds[i];
+                    if (!global && pass.draws && (b.x >= r.x + r.w || b.y >= r.y + r.h ||
+                                       b.x + b.w <= r.x || b.y + b.h <= r.y)) continue;
+                    emit_textured(cmd, i, global ? area : r);
+                }
             } else cmd.triangles(batch.vertices.data(), batch.vertices.size(), r.x, r.y, pass.compare, write_z);
-            if (!cmd.run(native ? area.w : w, native ? area.h : h, write_z, rgba,
+            ++windows;
+            if (!cmd.reuse_bins) ++bin_jobs;
+            const auto job = tick();
+            if (!cmd.run(native || global ? area.w : w, native || global ? area.h : h, write_z, rgba,
                          cleared ? color_clear.rgba : 0, &jobs)) {
                 display->hw_info = "mali400-job-failed";
                 device.ready = false;
                 return false;
             }
-            if (target) ++target->count;
+            const auto completed = tick();
+            tile_us += completed - job;
+            if (target) { if (!reuse) ++target->count; }
             else if (!direct) {
                 transfer(c, device.color, r, w * 4, coverage, true);
                 ++color_readbacks;
             }
-            if (write_z && cache.surface.valid()) ++cache.count;
+            if (write_z && cache.surface.valid()) { if (!previous_z) ++cache.count; }
             else if (write_z) {
                 transfer(zs, device.depth, r, w * 4, coverage, true);
                 ++cache.readbacks;
             }
+            copy_us += tick() - completed;
         }
     }
     if (!jobs.finish()) {
@@ -431,10 +1058,27 @@ bool execute(FbDev* display) {
     return true;
 }
 
+static void reset_pass() {
+    large_textures.pending = 0;
+    vertex.clear();
+    color_clear.surface = {};
+    if (pass.custom_pp) for (auto& e : resident) e.pending = false;
+    pass.custom_pp = false;
+    pass.bank = pass.draws = pass.texture_bytes = pass.next_position = pass.shader_words = 0;
+    pass.batch.vertices.clear();
+    pass.batch.extra.clear();
+}
+
 bool flush(FbDev* display, bool slice_end) {
+    if (!slice_end && !release_present(display)) return false;
+    return flush_pass(display, slice_end, nullptr);
+}
+
+bool flush_pass(FbDev* display, bool slice_end, Writeback* copy, bool continuing) {
     // Large streams split between draws. All vertex inputs, programs and
     // uniforms have already been copied. Only unshared, offscreen BOs can
     // remain pending until presentation or a conflicting access.
+    if (slice_end && pass.draws && display->hw_queue_scanout) return true;
     if (slice_end && vertex.draws) {
         for (const auto& t : colors)
             if (t.surface.valid() && RenderPass::same(pass.color, t.surface)) return true;
@@ -447,22 +1091,54 @@ bool flush(FbDev* display, bool slice_end) {
             color_clear.surface = {};
         return true;
     }
-    const bool ok = execute(display);
+    if (slice_end) ++split_slice;
+    const bool ok = execute(display, copy, continuing);
     if (ok) vertex_draws += vertex.draws;
-    vertex.clear();
-    color_clear.surface = {};
-    pass.custom_pp = false;
-    pass.batch.vertices.clear();
-    pass.batch.extra.clear();
+    reset_pass();
     return ok;
 }
 
+static bool conflicts(FbDev* display, uintptr_t start, uint64_t bytes) {
+    return posted_cores && (overlaps(posted_color, start, bytes) || overlaps(posted_depth, start, bytes) ||
+                            (start < uintptr_t(display->pixels) + display->fb_bytes && start + bytes > uintptr_t(display->pixels)));
+}
+
 bool resolve(FbDev* display, uintptr_t start, uint64_t bytes) {
+    if (conflicts(display, start, bytes) && !finish_present(display)) return false;
+    if (pass.draws && (overlaps(pass.color.mem, start, bytes) || overlaps(pass.zs.mem, start, bytes))) ++split_resolve;
     if ((vertex.draws || !pass.batch.vertices.empty()) && (overlaps(pass.color.mem, start, bytes) || overlaps(pass.zs.mem, start, bytes)) &&
         !flush(display)) return false;
     resolve_colors(start, bytes);
     if (overlaps(color_clear.surface.mem, start, bytes)) color_clear.surface = {};
     if (overlaps(depth_cache.surface.mem, start, bytes)) depth_cache.store();
+    return true;
+}
+
+// Keep a depth reset inside the tile list, in order with surrounding
+// geometry. A masked rectangle writes only depth, preserving stencil and
+// color. Only exact zero and one bypass the normal clear conversion.
+bool append_depth_clear(const P::State& st, const P::Rect& r, float depth) {
+    if (!pass.draws || pass.draws == kMaxPpDraws || pass.next_position + 6 > PpAux::kVertices ||
+        st.ncolor != 1 || !RenderPass::same(st.color[0], pass.color) || !RenderPass::same(st.zs, pass.zs) ||
+        !contains(pass.batch.clip, r) || contains(r, pass.batch.clip) || (depth != 0 && depth != 1))
+        return false;
+    const float l = r.x, t = r.y, b = r.y + r.h, h = r.x + r.w;
+    const Vertex rect[] = {{l, t, depth, 1, {}}, {h, t, depth, 1, {}}, {l, b, depth, 1, {}},
+                           {l, b, depth, 1, {}}, {h, t, depth, 1, {}}, {h, b, depth, 1, {}}};
+    if (!pass.batch.vertices.append(rect, 6)) return false;
+    const unsigned i = pass.draws++;
+    auto* state = pp_aux.mem->states[i].custom_state;
+    __builtin_memcpy(state, device.job->state, sizeof(Job::state));
+    state[2] = cpu_to_le32(kReplaceColor);
+    state[3] = cpu_to_le32(1u | (kAlways << 1) | (3u << 4));
+    state[15] = cpu_to_le32(address(offsetof(Job, colors)));
+    texture_vertex.ranges[i] = {};
+    pass.clips[i] = pass.bounds[i] = r;
+    pass.positions[i] = pass.next_position;
+    pass.next_position += 8;
+    pass.starts[i + 1] = pass.batch.vertices.size();
+    pass.write_z = true;
+    pass.box = pass.batch.clip;
     return true;
 }
 
@@ -481,8 +1157,46 @@ Result clear(FbDev* display, const P::State& st, const P::Clear& op) {
             return Result::kDeclined;
         r = sc;
     }
-    if (!flush(display)) return Result::kFailed;
+    if (!(op.mask & abi::kPipeClearColor) && append_depth_clear(st, r, op.depth)) {
+        ++folded_clear;
+        return Result::kSubmitted;
+    }
+    // A depth-only clear can commute with pending color-only draws. A
+    // full replacement of both attachments can discard those draws entirely.
+    const bool same = pass.draws && st.ncolor == 1 && RenderPass::same(pass.color, st.color[0]) &&
+                      !overlaps(pass.color.mem, z.mem.vram, z.mem.size) && contains(r, pass.batch.clip);
+    const bool fold = same && !pass.zs.valid() && !(op.mask & abi::kPipeClearColor);
+    const bool replace = same && (op.mask & abi::kPipeClearColor) &&
+                         ((op.mask & abi::kPipeClearNoMasks) || st.blend[0].color_mask == 15) &&
+                         (!pass.write_z || RenderPass::same(pass.zs, z));
+    if (replace) {
+        ++replaced_clear;
+        reset_pass();
+    } else if (fold) {
+        ++folded_clear;
+    } else {
+        if (pass.draws) ++split_clear;
+        if (!flush_pass(display, false, nullptr)) return Result::kFailed;
+    }
+    // A full depth reset only replaces the cached clear value. No
+    // pixels from the outstanding pass need to be imported in this case.
     auto& cache = depth_cache;
+    if (posted_cores) {
+        bool wait = !RenderPass::same(z, cache.surface) || !contains(cache.region, r) || !contains(r, cache.region);
+        if (op.mask & abi::kPipeClearColor) {
+            for (unsigned i = 0; i < st.ncolor; ++i) {
+                const auto& c = st.color[i];
+                for (const auto& t : colors)
+                    if (overlaps(t.surface.mem, c.mem.vram, c.mem.size) &&
+                        !(RenderPass::same(t.surface, c) && contains(r, t.region) &&
+                          ((op.mask & abi::kPipeClearNoMasks) || st.blend[i].color_mask == 15))) wait = true;
+            }
+        }
+        if (wait && !finish_present(display)) return Result::kFailed;
+    }
+    if (!(op.mask & abi::kPipeClearColor) && RenderPass::same(z, cache.surface) &&
+        !contains(r, cache.region) && cache.clear_rect(r, gpu::sw::unorm24(op.depth)))
+        return Result::kSubmitted;
     uint32_t stencil;
     if (RenderPass::same(z, cache.surface) && contains(cache.region, r) && contains(r, cache.region)) {
         stencil = cache.value;
@@ -491,7 +1205,7 @@ Result clear(FbDev* display, const P::State& st, const P::Clear& op) {
         if (!uniform_stencil(z, r, stencil)) return Result::kDeclined;
     }
     // Other aspects use the same packing and write masks as software draws.
-    color_clear.surface = {};
+    if (!fold) color_clear.surface = {};
     prepare_color_clear(st, op, r);
     if (op.mask & abi::kPipeClearColor) {
         P::Clear color = op;
@@ -561,7 +1275,8 @@ bool shade(const P::State& st, const P::Draw& draw, const S::Io& input) {
                  !measured.measure(in, flat) || !vertex.reserve(device, in.data.size() * sizeof(float)))) return false;
     const auto& attributes = hit ? entry->attributes : measured;
     const unsigned n = hit ? entry->vertices : in.data.size() / (attributes.attribs * 4);
-    if (n > VertexJob::kCapacity - vertex.vertices || !compiler.compile(st, attributes, input, flat, area)) return false;
+    if (n > VertexJob::kCapacity - vertex.vertices || !compiler.compile(st, attributes, input, flat, area) ||
+        !vertex.fits(compiler)) return false;
     if (!vertex.draws) {
         pass.color = c;
         pass.zs = depth;
@@ -595,6 +1310,16 @@ bool shade(const P::State& st, const P::Draw& draw, const S::Io& input) {
 }
 
 Result raster(FbDev* display, const P::State& st, const P::Draw& draw) {
+    // A finished image can catch an earlier vblank while we are still
+    // preparing draws for the next one. Never wait here for either engine.
+    if (frames.ready && !frames.submit(display, false)) return Result::kFailed;
+    if (posted_cores && posted_display && frames.active() && !(pass.draws & 1u) &&
+        (!frames.queued || (display->hw_scanout_pending && !display->hw_scanout_pending(display)))) {
+        bool done = true;
+        for (unsigned i = 0; i < posted_cores; ++i)
+            done &= (device.read(kPpInterrupt + i * kPixelStride) & 1u) != 0;
+        if (done && !finish_present(display)) return Result::kFailed;
+    }
     using F = abi::PipeFmt;
     const auto& c = st.color[0];
     const bool rgba = c.fmt == F::kR8G8B8A8Unorm, z = st.ds.depth_test && st.zs.valid();
@@ -614,7 +1339,9 @@ Result raster(FbDev* display, const P::State& st, const P::Draw& draw) {
         batch.input = fs.input;
         batch.limit = kMaxVertices;
         P::Rect box;
-        if (!gpu::sw::prepare_triangles(st, draw, batch) || !raster32::bounds(batch, box) ||
+        if (!gpu::sw::prepare_triangles(st, draw, batch)) return Result::kDeclined;
+        if (batch.vertices.empty()) return Result::kEmpty;
+        if (!raster32::bounds(batch, box) ||
             box.x + box.w > c.width || box.y + box.h > c.height) return Result::kDeclined;
 
         const auto& clip = batch.clip;
@@ -652,83 +1379,157 @@ Result raster(FbDev* display, const P::State& st, const P::Draw& draw) {
         return Result::kSubmitted;
     }
 
+    auto decline = [&](const char* why) {
+        display->pipe_reason = why;
+        return Result::kDeclined;
+    };
     // Programmable PP fragment shader + textured + alpha-blended 3D path
     uint32_t tmp_blend[3]{};
-    if (!pp::pack_blend_words(blend, st.blend_color, tmp_blend)) return Result::kDeclined;
-
-    pp::CompiledFragment compiled{};
-    if (const auto* cached = find_pp_shader(st.fs)) {
-        compiled = cached->compiled;
-    } else if (!pp::compile_fragment(*st.fs_ir, compiled)) {
-        return Result::kDeclined;
-    }
-    if (compiled.varying_count > gpu::sw::kMaxRasterInputs) return Result::kDeclined;
-
-    // Collect FP16 uniforms
-    uint16_t fp16_u[pp::kMaxUniformVec4s * 4]{};
-    for (uint8_t i = 0u; i < compiled.uniform_vec4s; ++i) {
-        const auto& u = compiled.uniforms[i];
-        if (u.buf >= P::kMaxCbufs) return Result::kDeclined;
-        const auto& cb = st.cb[P::kStageFs][u.buf];
-        const auto* base = cb.cpu ? cb.cpu : gpu::sw::mem_at(static_cast<const uint8_t*>(nullptr), cb.mem.vram);
-        const uint64_t sz = cb.cpu || (cb.bytes && cb.bytes < cb.mem.size) ? cb.bytes : cb.mem.size;
-        if (!base || uint64_t(u.vec4_index) * 16u + 16u > sz) return Result::kDeclined;
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            fp16_u[i * 4u + k] = pp::f32_bits_to_f16(abi::rd_le32(base + uint64_t(u.vec4_index) * 16u + k * 4u));
-        }
-    }
-
-    // Validate bound 2D textures
-    P::Texture bound_tex[pp::kMaxTextures]{};
-    P::Sampler bound_samp[pp::kMaxTextures]{};
-    for (uint8_t i = 0u; i < compiled.texture_count; ++i) {
-        const uint8_t unit = compiled.tex_units[i];
-        if (unit >= P::kMaxUnits || !st.tex[P::kStageFs][unit].bound()) return Result::kDeclined;
-        const auto& tb = st.tex[P::kStageFs][unit];
-        if (tb.tex.target != abi::PipeTexTarget::k2D || tb.tex.driver_layout || tb.tex.driver_zs ||
-            tb.tex.samples != 1u || !tb.tex.width || !tb.tex.height ||
-            tb.tex.width > 256u || tb.tex.height > 256u) {
-            return Result::kDeclined;
-        }
-        bound_tex[i] = tb.tex;
-        bound_samp[i] = tb.samp;
-    }
-
-    // Flush any pending simple/GP batch before submitting programmable PP draw
-    if ((vertex.draws || !pass.batch.vertices.empty()) && !flush(display)) return Result::kFailed;
+    if (!pp::pack_blend_words(blend, st.blend_color, tmp_blend)) return decline("mali400: blend");
 
     gpu::sw::RasterBatch batch;
-    batch.limit = kMaxVertices;
-    if (compiled.varying_count > 0u) {
-        batch.input = compiled.varying_inputs[0];
-        if (compiled.varying_count > 1u) {
-            batch.ninputs = compiled.varying_count;
-            for (uint32_t i = 0u; i < compiled.varying_count; ++i) {
-                const uint8_t idx = compiled.varying_inputs[i];
-                batch.inputs[i] = {idx, idx, compiled.varying_flat[i], false};
-            }
+    // Batched draws upload code and uniforms before returning. Borrow
+    // cached code directly and keep pass.fs for the deferred single draw.
+    static pp::CompiledFragment scratch;
+    const auto* cached = find_pp_shader(st.raster_fs ? st.raster_fs : st.fs);
+    const auto& compiled = cached ? cached->compiled : scratch;
+    const P::DrawConstant constants{st, draw};
+    if (!cached && !pp::compile_fragment(*st.fs_ir, scratch, false, &constants)) {
+        // An inactive branch can hide indirect indexing and dynamic loops.
+        // Only specialize after the ordinary compiler has declined a draw.
+        S::Module variant;
+        unsigned split = 0;
+        if (!S::specialize_fragment(*st.fs_ir, variant, P::DrawConstant{st, draw, &split})) {
+            if (split && gpu::sw::can_prepare_triangles(st, draw)) display->pipe_raster_prefix = split;
+            return decline("mali400: shader");
+        }
+        P::prune_zero_samples(variant, constants);
+        if (!pp::compile_fragment(variant, scratch) && !pp::compile_fragment(variant, scratch, true))
+            return decline("mali400: specialized shader");
+        if (variant.inputs.empty() || variant.inputs.size() > gpu::sw::kMaxRasterInputs ||
+            compiled.varying_count != variant.inputs.size()) return decline("mali400: specialized inputs");
+        unsigned j = 0;
+        for (const auto& input : variant.inputs) {
+            const auto& original = st.fs_ir->inputs;
+            while (j < original.size() && (original[j].sem != input.sem || original[j].index != input.index)) ++j;
+            if (j == original.size()) return decline("mali400: specialized input link");
+            batch.selection[batch.selected++] = j++;
         }
     }
+    if (compiled.varying_count > gpu::sw::kMaxRasterInputs) return decline("mali400: varyings");
+    if (!display->pipe_draw && !compiled.texture_count && !blend.enable) return decline("mali400: no texture");
+    if (compiled.uses_fragcoord || st.fs_ir->outputs.size() != 1)
+        return decline("mali400: fragment state");
+    uint16_t fp16_u[pp::kMaxUniformVec4s * 4]{};
+    P::Texture bound_tex[pp::kMaxTextures]{};
+    P::Sampler bound_samp[pp::kMaxTextures]{};
+    uint8_t alpha_ref = 0;
+    unsigned large = 0;
+    if (!pp::alpha_reference(compiled, st, alpha_ref) ||
+        !collect_fs_uniforms_and_tex(st, compiled, fp16_u, bound_tex, bound_samp, &large))
+        return decline("mali400: unsupported uniforms or texture");
+    if (!pp_aux.ensure(device)) return decline("mali400: DMA exhausted");
+
+    batch.vertices.swap(texture_vertex.vertices);
+    batch.extra.swap(texture_vertex.extra);
+    batch.vertices.clear();
+    batch.extra.clear();
+    batch.limit = PpAux::kVertices;
+    // Collect all inputs so a flat colour (replicated at each vertex)
+    // can coexist with perspective-correct texture coordinates.
+    // The shared geometry path expands aliased points into two triangles.
+    // All four corners have the same W, so PointCoord is affine even on
+    // hardware that always applies perspective correction.
+    const bool points = draw.prim == abi::PipePrim::kPoints &&
+                        !(st.rs.flags & (abi::kPipeRsPointSmooth | abi::kPipeRsOffsetPoint));
+    // The shared triangle expander bakes polygon offset into vertex Z.
+    // Keep the usual filled-triangle restrictions and leave bias off in PP.
+    if (!gpu::sw::can_prepare_triangles(st, draw, true, points) ||
+        (!batch.selected && compiled.varying_count != st.fs_ir->inputs.size()))
+        return decline("mali400: primitive state");
+    batch.prims = true;
+    batch.clip_to_view = true;
+    const auto begin = tick();
+#ifdef MALI_DISABLE_TEXTURE_GP
+    constexpr bool use_gp = false;
+#else
+    const bool use_gp = !points && !(st.rs.flags & abi::kPipeRsOffsetFill) &&
+                        texture_vertex.prepare(st, draw, compiled, batch);
+#endif
+    if (!use_gp && !gpu::sw::prepare_triangles(st, draw, batch)) return decline("mali400: geometry");
+    vertex_us += tick() - begin;
+    if (batch.vertices.empty()) return Result::kEmpty;
+    if (!use_gp && compiled.varying_count > 1 &&
+        batch.extra.size() < batch.vertices.size() * (compiled.varying_count - 1u) * 4u)
+        return decline("mali400: missing varyings");
+    for (unsigned i = 0; i < compiled.varying_count; ++i)
+        if (compiled.varying_inputs[i] != i || (!points && batch.inputs[i].np && !batch.inputs[i].flat))
+            return decline("mali400: interpolation");
     P::Rect box;
-    P::State sw_st = st;
-    if (find_pp_shader(sw_st.fs)) sw_st.fs = nullptr;
-    if (!gpu::sw::prepare_triangles(sw_st, draw, batch) || !raster32::bounds(batch, box) ||
-        box.x + box.w > c.width || box.y + box.h > c.height) return Result::kDeclined;
+    if (!raster32::bounds(batch, box)) return Result::kEmpty;
+    if (box.x + box.w > c.width || box.y + box.h > c.height) return decline("mali400: bounds");
 
     const auto& clip = batch.clip;
-    if (clip.w > 4096 || clip.h > 4096) return Result::kDeclined;
+    if (clip.w > 4096 || clip.h > 4096) return decline("mali400: coordinates");
     for (const auto& v : batch.vertices) {
         if (!(v.x >= float(clip.x + clip.w) - 4096 && v.x < float(clip.x) + 4096 &&
               v.y >= float(clip.y + clip.h) - 4096 && v.y < float(clip.y) + 4096 &&
-              v.inv_w > 0 && gpu::fmath::isfinite(v.inv_w))) return Result::kDeclined;
+              v.inv_w > 0 && gpu::fmath::isfinite(v.inv_w))) return decline("mali400: vertex");
     }
 
+    // Each draw owns its shader, uniforms, texture snapshot and varying
+    // range. The PLBU can then bin all draws for a tile in submission order.
+    const auto depth = z ? st.zs : P::Surface{};
+    const auto& previous = pass.batch.clip;
+    const unsigned positions = use_gp ? texture_vertex.size() : batch.vertices.size();
+    const bool space = pass.draws < kMaxPpDraws && pass.next_position + positions <= PpAux::kVertices &&
+                       pass.shader_words + pp::Program::kMaxWords <= PpAux::kShaderWords;
+    bool join = pass.draws && space && RenderPass::same(c, pass.color) &&
+                (!z || !pass.zs.valid() || RenderPass::same(depth, pass.zs)) && contains(previous, clip);
+    if (!join && pass.draws) {
+        if (!space) ++split_limit;
+        else ++split_state;
+    }
+    const bool fits = join;
+    uint32_t used = pass.texture_bytes;
+    for (unsigned i = 0; join && i < compiled.texture_count; ++i)
+        if (!(large & (1u << i))) join = texture(bound_tex[i], bound_samp[i], used, nullptr);
+    if (fits && !join && large_textures.extend(display, pass.bank)) {
+        ++pass.bank;
+        pass.texture_bytes = 0;
+        join = true;
+    }
+    if (fits && !join) ++split_tex;
+    if (!join && (vertex.draws || !pass.batch.vertices.empty()) &&
+        !flush_pass(display, false, nullptr, true)) return Result::kFailed;
+    unsigned addresses[pp::kMaxTextures]{};
+    if (large && !large_textures.reserve(display, large, bound_tex, bound_samp, addresses))
+        return decline("mali400: large textures");
+    const unsigned first = pass.next_position;
+    pass.bounds[pass.draws] = box;
+    pass.clips[pass.draws] = clip;
+    if (use_gp) batch.clip = texture_vertex.grid;
+    // PLBU indexed destination addresses must be 64-byte aligned.
+    pass.positions[pass.draws] = first;
+    pass.next_position = (first + positions + 3u) & ~3u;
+    if (join) {
+        const auto& r = pass.box;
+        const auto x1 = r.x + r.w > box.x + box.w ? r.x + r.w : box.x + box.w;
+        const auto y1 = r.y + r.h > box.y + box.h ? r.y + r.h : box.y + box.h;
+        if (r.x < box.x) box.x = r.x;
+        if (r.y < box.y) box.y = r.y;
+        box.w = x1 - box.x;
+        box.h = y1 - box.y;
+    }
     pass.color = c;
-    pass.zs = z ? st.zs : P::Surface{};
+    // Every render state carries its own compare and write enable.
+    // The PP writeback must retain depth if any draw updated it.
+    if (!join || z) pass.zs = depth;
     pass.compare = z ? st.ds.depth_func : abi::PipeCompare::kAlways;
-    pass.write_z = z && st.ds.depth_write;
+    const bool draw_write = z && st.ds.depth_write;
+    pass.write_z = (join && pass.write_z) || draw_write;
     pass.custom_pp = true;
-    pass.fs = compiled;
+    pass.alpha_ref = alpha_ref;
     pass.blend = blend;
     for (unsigned k = 0; k < 4u; ++k) pass.blend_color[k] = st.blend_color[k];
     for (unsigned k = 0; k < uint32_t(compiled.uniform_vec4s) * 4u; ++k) pass.fp16_uniforms[k] = fp16_u[k];
@@ -738,10 +1539,30 @@ Result raster(FbDev* display, const P::State& st, const P::Draw& draw) {
         pass.samp[k] = bound_samp[k];
     }
     pass.box = box;
+    auto prior = static_cast<gpu::sw::RasterBatch&&>(pass.batch);
     pass.batch = static_cast<gpu::sw::RasterBatch&&>(batch);
-
-    if (!flush(display)) return Result::kFailed;
+    const auto upload = tick();
+    if (use_gp) texture_vertex.append(st, first, compiled.varying_count);
+    else texture_vertex.ranges[pass.draws] = {};
+    if (!prepare_custom_pp(compiled, draw_write, use_gp, first, large ? addresses : nullptr)) return Result::kFailed;
+    upload_us += tick() - upload;
+    if (join) {
+        if (!prior.vertices.append(pass.batch.vertices.data(), pass.batch.vertices.size())) return Result::kFailed;
+        pass.batch.vertices.swap(texture_vertex.vertices);
+        pass.batch.extra.swap(texture_vertex.extra);
+        pass.batch = static_cast<gpu::sw::RasterBatch&&>(prior);
+    } else {
+        prior.vertices.swap(texture_vertex.vertices);
+        prior.extra.swap(texture_vertex.extra);
+    }
+    pass.starts[++pass.draws] = pass.batch.vertices.size();
+    if ((display->pipe_draw || c.mem.size <= kPageBytes || (z && depth.mem.size <= kPageBytes) ||
+         overlaps(c.mem, reinterpret_cast<uintptr_t>(display->pixels), display->fb_bytes)) &&
+        !flush(display)) return Result::kFailed;
     ++pp_draws;
+    if (compiled.texture_count) ++textured;
+    if (compiled.texture_count > 1) ++multitex;
+    if (blend.enable) ++blended;
     return Result::kSubmitted;
 }
 
@@ -829,8 +1650,9 @@ bool verify(Mali400& gpu) {
 }
 
 void discard_host(FbDev* dev, uintptr_t start, uint64_t bytes) {
+    if (conflicts(dev, start, bytes)) (void)finish_present(dev);
     // The other attachment can survive this buffer's release.
-    if (vertex.draws && (overlaps(pass.color.mem, start, bytes) || overlaps(pass.zs.mem, start, bytes)))
+    if ((vertex.draws || pass.draws) && (overlaps(pass.color.mem, start, bytes) || overlaps(pass.zs.mem, start, bytes)))
         (void)flush(dev);
     if (overlaps(color_clear.surface.mem, start, bytes)) color_clear.surface = {};
     discard_colors(start, bytes);
@@ -892,41 +1714,6 @@ bool resolve_fs_program(const P::State& st, pp::CompiledFragment& out) {
     }
     if (st.fs_ir && pp::compile_fragment(*st.fs_ir, out)) return true;
     return false;
-}
-
-bool collect_fs_uniforms_and_tex(const P::State& host_st, const pp::CompiledFragment& fs,
-                                 uint16_t fp16_u[pp::kMaxUniformVec4s * 4],
-                                 P::Texture bound_tex[pp::kMaxTextures],
-                                 P::Sampler bound_samp[pp::kMaxTextures]) {
-    for (uint8_t i = 0u; i < fs.uniform_vec4s; ++i) {
-        const auto& u = fs.uniforms[i];
-        if (u.buf >= P::kMaxCbufs) return false;
-        const auto& cb = host_st.cb[P::kStageFs][u.buf];
-        const auto* base = cb.cpu ? cb.cpu : gpu::sw::mem_at(static_cast<const uint8_t*>(nullptr), cb.mem.vram);
-        const uint64_t sz = cb.cpu || (cb.bytes && cb.bytes < cb.mem.size) ? cb.bytes : cb.mem.size;
-        if (!base || uint64_t(u.vec4_index) * 16u + 16u > sz) return false;
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            fp16_u[i * 4u + k] = pp::f32_bits_to_f16(abi::rd_le32(base + uint64_t(u.vec4_index) * 16u + k * 4u));
-        }
-    }
-    for (uint8_t i = 0u; i < fs.texture_count; ++i) {
-        const uint8_t unit = fs.tex_units[i];
-        if (unit >= P::kMaxUnits || !host_st.tex[P::kStageFs][unit].bound()) return false;
-        const auto& tb = host_st.tex[P::kStageFs][unit];
-        if (tb.tex.target != abi::PipeTexTarget::k2D || tb.tex.driver_layout || tb.tex.driver_zs ||
-            tb.tex.samples != 1u || !tb.tex.width || !tb.tex.height ||
-            tb.tex.width > 256u || tb.tex.height > 256u) {
-            return false;
-        }
-        const auto& fi = P::fmt_info(tb.tex.fmt);
-        if (fi.compressed || !fi.bytes) return false;
-        uint8_t dummy[4]{};
-        const uint8_t zero[4]{};
-        if (!unpack_texel_rgba8(tb.tex.fmt, zero, dummy)) return false;
-        bound_tex[i] = tb.tex;
-        bound_samp[i] = tb.samp;
-    }
-    return true;
 }
 
 // GPU-side GP vertex + programmable PP fragment draw (supports 0..4 varyings, textures, uniforms, alpha blend).
@@ -994,7 +1781,8 @@ bool shade_custom(const P::State& st, const P::Draw& draw, const pp::CompiledFra
     if (!in.prepare(st, draw, any_flat, limit) || !measured.measure(in, any_flat)) return false;
     const unsigned n = in.data.size() / (measured.attribs * 4u);
     if (n > limit || !vertex.reserve(device, in.data.size() * sizeof(float))) return false;
-    if (!custom_compiler.compile_multi(st, measured, inputs, fs.varying_count, any_flat, area)) return false;
+    if (!custom_compiler.compile_multi(st, measured, inputs, fs.varying_count, any_flat, area) ||
+        !vertex.fits(custom_compiler)) return false;
     if (!pp_aux.ensure(device)) return false;
 
     const bool z = st.ds.depth_test && st.zs.valid();
@@ -1144,7 +1932,9 @@ bool mali_pipe_draw_supported(FbDev* display, const P::State& st, const P::Draw&
     uint16_t fp16_u[pp::kMaxUniformVec4s * 4]{};
     P::Texture bound_tex[pp::kMaxTextures]{};
     P::Sampler bound_samp[pp::kMaxTextures]{};
-    if (!collect_fs_uniforms_and_tex(host_st, fs, fp16_u, bound_tex, bound_samp))
+    uint8_t alpha_ref = 0;
+    if (!pp::alpha_reference(fs, host_st, alpha_ref) ||
+        !collect_fs_uniforms_and_tex(host_st, fs, fp16_u, bound_tex, bound_samp))
         return pipe_decline(display, "mali400: unsupported uniforms or texture");
     return true;
 }
@@ -1160,12 +1950,15 @@ bool mali_pipe_draw(FbDev* display, P::State& st, const P::Draw& draw) {
     uint16_t fp16_u[pp::kMaxUniformVec4s * 4]{};
     P::Texture bound_tex[pp::kMaxTextures]{};
     P::Sampler bound_samp[pp::kMaxTextures]{};
-    if (!collect_fs_uniforms_and_tex(host_st, fs, fp16_u, bound_tex, bound_samp))
+    uint8_t alpha_ref = 0;
+    if (!pp::alpha_reference(fs, host_st, alpha_ref) ||
+        !collect_fs_uniforms_and_tex(host_st, fs, fp16_u, bound_tex, bound_samp))
         return pipe_decline(display, "mali400: unsupported uniforms or texture");
 
     if ((vertex.draws || !pass.batch.vertices.empty()) && !flush(display))
         return pipe_decline(display, "mali400: pending flush failed");
 
+    pass.alpha_ref = alpha_ref;
     // 1. Primary path: full GPU-side GP vertex shader + PLBU binning + PP programmable fragment shader
     if (shade_custom(host_st, draw, fs, fp16_u, bound_tex, bound_samp)) {
         if (!flush(display)) return pipe_decline(display, "mali400: GP+PP execution failed");

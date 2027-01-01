@@ -77,7 +77,7 @@ inline constexpr uint8_t kFieldBits[kFieldCount] = {
     34u, 62u, 41u, 43u, 30u, 44u, 31u, 30u, 41u, 73u, 64u, 64u
 };
 
-// Special vec4 register indices (general purpose registers are 0..11; 0 = frag_color)
+// Special vec4 register indices (general purpose registers are 0..5; 0 = frag_color)
 constexpr uint8_t kRegFragColor = 0u;
 constexpr uint8_t kRegConst0    = 12u;
 constexpr uint8_t kRegConst1    = 13u;
@@ -102,6 +102,7 @@ enum class OutMod : uint8_t {
 // Vec4 / Float Mul ops (0..7 = multiply with power-of-2 shift; 0 = shift 0)
 enum class MulOp : uint8_t {
     kMul  = 0x00u,
+    kMul2 = 0x01u, // product scaled by two
     kNot  = 0x08u,
     kAnd  = 0x09u,
     kOr   = 0x0Au,
@@ -575,7 +576,9 @@ inline uint32_t encode_instruction(const Instruction& ins, uint32_t* out_words, 
 }
 
 struct Program {
-    static constexpr uint32_t kMaxWords = 512u;
+    // Leave room for unrolled lighting, including the power sequence.
+    // PpAux reserves space for a full program before joining a pass.
+    static constexpr uint32_t kMaxWords = 768u;
     uint32_t words[kMaxWords]{};
     uint32_t word_count = 0u;
     uint32_t first_instr_words = 0u;

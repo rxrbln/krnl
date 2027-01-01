@@ -76,14 +76,21 @@ struct Compiler {
         uint64_t off;
     } bindings[1024];
     unsigned nbindings, lanes;
-    bool cached = false, half, provoking;
+    bool cached = false, half;
+    uint64_t revision = 0;
+    unsigned provoking = 0;
     gpu::pipe::Viewport viewport;
     unsigned origin_x, origin_y;
     gpu::Vec<ir::Inst> code;
     gpu::Vec<uint32_t> imm;
     Id *position = nullptr, *varyings[kMaxVaryings]{};
     unsigned nvaryings = 0;
-    Id window[4];
+    Id window[4], window_scale[3], window_center[3], proof[kNodes];
+    unsigned nproof = 0, attribs = 0;
+    Id transform[4][4], model[4][4];
+    unsigned transform_input = 0, used_inputs = 0;
+    bool implicit_w = false, two_stage = false;
+    bool matrix = false;
 
     bool read(const gpu::pipe::State& st, const Binding& b, uint32_t& word) const {
         if (b.buf >= gpu::pipe::kMaxCbufs) return false;
@@ -95,16 +102,20 @@ struct Compiler {
         return fm::isfinite(fm::from_bits(word));
     }
 
+    bool set_uniform(Id id, uint32_t word) {
+        auto& n = nodes[id];
+        auto& prev = words[n.ref.index * 4 + n.ref.lane];
+        if ((n.folded && prev != word) || !fm::isfinite(fm::from_bits(word))) return false;
+        prev = word;
+        n.range.lo = n.range.hi = fm::from_bits(word);
+        return true;
+    }
+
     bool update(const gpu::pipe::State& st) {
         for (unsigned i = 0; i < nbindings; ++i) {
-            auto& b = bindings[i];
-            auto& n = nodes[b.id];
+            const auto& b = bindings[i];
             uint32_t word;
-            if (!read(st, b, word)) return false;
-            auto& prev = words[n.ref.index * 4 + n.ref.lane];
-            if (n.folded && prev != word) return false;
-            prev = word;
-            n.range.lo = n.range.hi = fm::from_bits(word);
+            if (!read(st, b, word) || !set_uniform(b.id, word)) return false;
         }
         return true;
     }
@@ -301,6 +312,7 @@ struct Compiler {
         for (unsigned i = count; i--;) {
             const auto& n = nodes[i];
             if (!slot && n.uses) nodes[i].position = true;
+            if (n.uses && n.ref.file == File::kAttr) used_inputs |= 1u << n.ref.index;
             if (n.uses && n.ref.file == File::kNone)
                 for (Id a : n.args) ++nodes[a].uses;
         }
@@ -335,11 +347,33 @@ struct Compiler {
         return a.size() == b.size() && (a.empty() || !__builtin_memcmp(a.data(), b.data(), a.size() * sizeof(T)));
     }
 
-    bool compile_multi(const gpu::pipe::State& st, const AttributeBounds& in, const ir::Io* inputs,
-                       unsigned ninputs, bool flat, const gpu::pipe::Rect& area) {
+    // The viewport transform uses ordinary GP uniforms. Rebind them
+    // across subviews unless constant folding baked a value into the code.
+    bool window_uniforms(const gpu::pipe::State& st, const gpu::pipe::Rect& area, bool create) {
+        if (!create && origin_x == area.x && origin_y == area.y &&
+            !__builtin_memcmp(&viewport, &st.vp, sizeof(viewport))) return true;
+        const auto& vp = st.vp;
+        const float scale[] = {vp.w / 2, vp.h / 2, (vp.zfar - vp.znear) * (half ? 1.0f : 0.5f)};
+        const float center[] = {vp.x + scale[0] - area.x, vp.y + scale[1] - area.y, vp.znear + (half ? 0 : scale[2])};
+        for (unsigned i = 0; i < 3; ++i) {
+            if (create) {
+                window_scale[i] = literal(scale[i]);
+                window_center[i] = literal(center[i]);
+            } else if (!set_uniform(window_scale[i], fm::bits(scale[i])) ||
+                       !set_uniform(window_center[i], fm::bits(center[i]))) return false;
+        }
+        viewport = vp;
+        origin_x = area.x;
+        origin_y = area.y;
+        return !failed;
+    }
+
+    // Resolve the shader and uniform specialization before fetching any vertices.
+    bool specialize(const gpu::pipe::State& st, const ir::Io* inputs, unsigned ninputs, bool flat,
+                    const gpu::pipe::Rect& area, unsigned flat_mask = ~0u) {
         const auto& vs = *st.vs_ir;
-        if (ninputs > kMaxVaryings || vs.temps > kTemps || vs.code.size() > 256 || in.attribs > 16 || !in.attribs ||
-            in.attribs != vs.inputs.size() * (flat ? 2u : 1u) ||
+        if (ninputs > kMaxVaryings || vs.temps > kTemps || vs.code.size() > 256 ||
+            vs.inputs.empty() || vs.inputs.size() > (flat ? 8u : 16u) ||
             vs.outputs.size() > ir::kMaxIo || !vs.arrays.empty() ||
             !vs.samplers.empty() || !vs.images.empty() || !vs.sbufs.empty()) return false;
         Id* pos = nullptr;
@@ -366,12 +400,12 @@ struct Compiler {
 
         const bool half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
         const unsigned n = vs.inputs.size() * 4;
+        flat_mask = flat ? flat_mask & ((1u << ninputs) - 1u) : 0u;
         bool same_vars = (nvaryings == ninputs);
         for (unsigned v = 0; same_vars && v < ninputs; ++v) same_vars = (varyings[v] == vars[v]);
-        if (!(cached && position == pos && same_vars && lanes == n && provoking == flat &&
-              half == half_z && origin_x == area.x && origin_y == area.y &&
-              !__builtin_memcmp(&viewport, &st.vp, sizeof(viewport)) &&
-              same(code, vs.code) && same(imm, vs.imm) && update(st))) {
+        if (!(cached && position == pos && same_vars && lanes == n && provoking == flat_mask &&
+              half == half_z && same(code, vs.code) && same(imm, vs.imm) && update(st) &&
+              window_uniforms(st, area, false))) {
             cached = false;
             position = pos;
             nvaryings = ninputs;
@@ -379,22 +413,146 @@ struct Compiler {
             for (unsigned v = ninputs; v < kMaxVaryings; ++v) varyings[v] = nullptr;
             half = half_z;
             lanes = n;
-            provoking = flat;
-            viewport = st.vp;
-            origin_x = area.x;
-            origin_y = area.y;
+            provoking = flat_mask;
             if (!build(st, area)) return false;
+            ++revision;
+            nproof = 0;
+            for (unsigned i = 0; i < count; ++i)
+                if (nodes[i].position && nodes[i].ref.file == File::kNone) proof[nproof++] = i;
+            matrix = matrix_position();
             cached = code.copy_from(vs.code) && imm.copy_from(vs.imm);
         }
+        attribs = vs.inputs.size() * (flat ? 2u : 1u);
+        return true;
+    }
+
+    // Match the shared shader lowerer's matrix * vector expression. Cache
+    // node IDs, not coefficient values, since uniforms change between draws.
+    bool match_matrix(const Id* result, Id (&coeff)[4][4], Id (&v)[4]) {
+        for (unsigned row = 0; row < 4; ++row) {
+            Id sum = result[row];
+            for (unsigned k = 4; k--;) {
+                Id product = sum;
+                if (k) {
+                    const auto& add = nodes[sum];
+                    if (add.op != Op::kAdd) return false;
+                    product = add.args[0];
+                    sum = add.args[1];
+                }
+                if (k == 3 && constant(product)) {
+                    coeff[k][row] = product;
+                    if (row && v[k]) return false;
+                    continue;
+                }
+                const auto& mul = nodes[product];
+                if (mul.op != Op::kMul || !constant(mul.args[0])) return false;
+                if (row && v[k] != mul.args[1]) return false;
+                v[k] = mul.args[1];
+                if (!v[k]) return false;
+                coeff[k][row] = mul.args[0];
+            }
+        }
+        return true;
+    }
+
+    bool matrix_position() {
+        // A separate model transform often feeds both a varying and the
+        // clip position. Match both stages without changing their order.
+        Id outer[4]{}, inner[4]{};
+        if (!match_matrix(position, transform, outer)) return false;
+        two_stage = nodes[outer[0]].ref.file != File::kAttr;
+        if (two_stage && (!outer[3] || !match_matrix(outer, model, inner))) return false;
+        const auto& v = two_stage ? inner : outer;
+        implicit_w = !v[3];
+        transform_input = nodes[v[0]].ref.index;
+        for (unsigned k = 0; k < (implicit_w ? 3u : 4u); ++k) {
+            const auto input = nodes[v[k]].ref;
+            if (input.file != File::kAttr || input.lane != k || input.index != transform_input) return false;
+        }
+        return true;
+    }
+
+    bool projective() const {
+        return matrix && (nodes[transform[0][3]].range.lo != 0 || nodes[transform[1][3]].range.lo != 0 ||
+                          nodes[transform[2][3]].range.lo != 0);
+    }
+
+    // Independent z and w intervals lose their correlation under perspective.
+    // Check each packed position before submission, including indexed draws
+    // and the original (non-provoking) bank of flat-shaded primitives.
+    bool prove_matrix(const mali::Inputs& in) {
+        if (!matrix || in.attribs != attribs || in.data.empty() || in.data.size() % (4 * attribs)) return false;
+        typedef float Vec __attribute__((vector_size(16)));
+        typedef uint32_t Bits __attribute__((vector_size(16)));
+        auto magnitude = [](Vec x) {
+            return __builtin_bit_cast(Vec, __builtin_bit_cast(Bits, x) & 0x7fffffffu);
+        };
+        Vec m[4], first[4]{};
+        for (unsigned k = 0; k < 4; ++k)
+            for (unsigned row = 0; row < 4; ++row) {
+                m[k][row] = nodes[transform[k][row]].range.lo;
+                if (two_stage) first[k][row] = nodes[model[k][row]].range.lo;
+            }
+        const Vec scale{viewport.w / 2, viewport.h / 2, 0, 0};
+        const Vec center{viewport.x + scale[0] - origin_x, viewport.y + scale[1] - origin_y, 0, 0};
+        Vec low{4096, 4096, 0, 0}, high{-4096, -4096, 0, 0};
+        // Check varying inputs as well, but avoid collecting unrelated
+        // extrema or re-evaluating intervals for a perspective matrix.
+        Bits invalid{};
+        for (unsigned i = 0; i < in.data.size(); i += 4 * attribs) {
+            const float* base = in.data.data() + i;
+            for (unsigned j = 0; j < lanes; j += 4) {
+                Bits b;
+                __builtin_memcpy(&b, base + j, 16);
+                invalid |= __builtin_bit_cast(Bits, (b & 0x7f800000u) == 0x7f800000u);
+            }
+            const float* v = base + 4 * transform_input;
+            Vec pos{v[0], v[1], v[2], implicit_w ? 1.0f : v[3]};
+            auto apply = [&](const Vec* columns, Vec& error) {
+                const Vec a = columns[0] * pos[0], b = columns[1] * pos[1];
+                const Vec c = columns[2] * pos[2], d = columns[3] * pos[3];
+                pos = ((a + b) + c) + d;
+                error = (magnitude(a) + magnitude(b) + magnitude(c) + magnitude(d)) * 0x1p-19f;
+            };
+            Vec error, previous{};
+            if (two_stage) apply(first, previous);
+            apply(m, error);
+            // Propagate the first transform's absolute rounding error
+            // through the second, even when terms cancel.
+            if (two_stage)
+                for (unsigned k = 0; k < 4; ++k) error += magnitude(m[k]) * (2 * previous[k]);
+            const Vec p = pos;
+            const float w = p[3] - error[3];
+            if (!(w > 0.00001f && p[2] - error[2] >= (half ? 0 : -w) && p[2] + error[2] <= w)) return false;
+            const float inv = 1 / w;
+            // Keep both screen axes in the same vector as the matrix
+            // result. Reject unordered bounds even if a later vertex
+            // produces a finite extremum.
+            const Vec q = p * inv;
+            const Vec margin = (error + magnitude(q) * (2 * error[3])) * inv;
+            const Vec xy = q * scale + center;
+            const Vec pad = margin * magnitude(scale) + 1.0f / 1024;
+            const Vec lo = xy - pad, hi = xy + pad;
+            const auto inside = (lo > -4096.0f) & (hi < 4096.0f);
+            invalid |= __builtin_bit_cast(Bits, ~inside) & Bits{~0u, ~0u, 0, 0};
+            low = lo < low ? lo : low;
+            high = hi > high ? hi : high;
+        }
+        bounds[0] = {low[0], high[0]};
+        bounds[1] = {low[1], high[1]};
+        return !(invalid[0] | invalid[1] | invalid[2] | invalid[3]);
+    }
+
+    bool prove(const AttributeBounds& in) {
+        if (in.attribs != attribs) return false;
         for (unsigned i = 0; i < lanes; ++i)
             nodes[attrs[i / 4][i % 4]].range = in.channels[i];
-        for (unsigned i = 0; i < count; ++i) {
-            auto& v = nodes[i];
-            if (!v.position || v.ref.file != File::kNone) continue;
+        for (unsigned i = 0; i < nproof; ++i) {
+            auto& v = nodes[proof[i]];
             v.range = range(v);
             if (!(v.range.lo > -1e30f && v.range.hi < 1e30f)) return false;
         }
-        const auto w = nodes[pos[3]].range, z = nodes[pos[2]].range;
+        const auto w = nodes[position[3]].range, z = nodes[position[2]].range;
         if (!(w.lo > 0.00001f && z.lo >= (half ? 0 : -w.lo) && z.hi <= w.lo)) return false;
         for (unsigned k = 0; k < 3; ++k) {
             const auto r = nodes[window[k]].range;
@@ -404,6 +562,11 @@ struct Compiler {
         return true;
     }
 
+    bool compile_multi(const gpu::pipe::State& st, const AttributeBounds& in, const ir::Io* inputs,
+                       unsigned ninputs, bool flat, const gpu::pipe::Rect& area, unsigned flat_mask = ~0u) {
+        return specialize(st, inputs, ninputs, flat, area, flat_mask) && prove(in);
+    }
+
     bool compile(const gpu::pipe::State& st, const AttributeBounds& in, const ir::Io& input,
                  bool flat, const gpu::pipe::Rect& area) {
         return compile_multi(st, in, &input, 1u, flat, area);
@@ -411,6 +574,7 @@ struct Compiler {
 
     bool build(const gpu::pipe::State& st, const gpu::pipe::Rect& area) {
         const auto* pos = position;
+        used_inputs = 0;
         nbindings = 0;
         __builtin_memset(temps, 0, sizeof(temps));
         __builtin_memset(outputs, 0, sizeof(outputs));
@@ -427,18 +591,16 @@ struct Compiler {
             for (unsigned k = 0; k < 4; ++k)
                 if (varyings[v][k] == UINT16_MAX || nodes[varyings[v][k]].predicate) return false;
         }
-        const auto& vp = st.vp;
-        const float scale[] = {vp.w / 2, vp.h / 2, (vp.zfar - vp.znear) * (half ? 1.0f : 0.5f)};
-        const float center[] = {vp.x + scale[0] - area.x, vp.y + scale[1] - area.y, vp.znear + (half ? 0 : scale[2])};
+        if (!window_uniforms(st, area, true)) return false;
         const Id iw = calc(Op::kRcp, pos[3]);
         for (unsigned k = 0; k < 3; ++k) {
             Id v = calc(Op::kMul, pos[k], iw);
-            window[k] = calc(Op::kAdd, calc(Op::kMul, v, literal(scale[k])), literal(center[k]));
+            window[k] = calc(Op::kAdd, calc(Op::kMul, v, window_scale[k]), window_center[k]);
         }
         window[3] = iw;
         if (failed || !export4(window, 0, 0)) return false;
         for (unsigned v = 0; v < nvaryings; ++v) {
-            if (!export4(varyings[v], 1u + v, provoking ? lanes / 4 : 0)) return false;
+            if (!export4(varyings[v], 1u + v, (provoking & (1u << v)) ? lanes / 4 : 0)) return false;
         }
         return !failed;
     }
