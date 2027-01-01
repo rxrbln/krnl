@@ -492,7 +492,7 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if ((l1 & kPteV) == 0u || (l1 & (kPteR | kPteW | kPteX)) != 0u) return false;
     const auto* l0 = reinterpret_cast<const uint32_t*>(phys_ptr(static_cast<hal::PhysAddr>(l1 >> 10) << 12));
     const uint32_t pte = l0[static_cast<uint32_t>(va >> 12) & 0x3FFu];
-    if ((pte & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
+    if ((pte & (kPteV | kPteU | kPteR)) != (kPteV | kPteU | kPteR)) return false;
     if (write && (pte & (kPteW | kPteD)) != (kPteW | kPteD)) return false;
     const hal::PhysAddr pa = static_cast<hal::PhysAddr>(pte >> 10) << 12; // Sv32 physical addresses have 34 bits
     if (pa < kRamPhysBase || pa >= g_hw.ram_end) return false; // device memory
