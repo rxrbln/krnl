@@ -237,6 +237,8 @@ struct Compositor {
 
     void emit_client_cursor(uint32_t dst, const Window& w) {
         if (w.cursor_mode != 2) return;
+        const wm::Rect clip = wm::intersect(w.content_rect(), wm::Rect{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)});
+        if (clip.empty()) return;
         for (int y = 0; y < 32; ++y) {
             const auto mask = w.cursor[2*y], white = w.cursor[2*y+1];
             for (int x = 0; x < 32;) {
@@ -245,7 +247,7 @@ struct Compositor {
                 const bool light = white & (1u << x);
                 do ++x; while (x < 32 && (mask & (1u << x)) && bool(white & (1u << x)) == light);
                 const auto span = wm::Rect::xywh(cur_x - w.hot_x + start, cur_y - w.hot_y + y, x - start, 1);
-                emit_fill(dst, wm::intersect(w.content_rect(), span), light ? 0xffffff : 0);
+                emit_fill(dst, wm::intersect(clip, span), light ? 0xffffff : 0);
             }
         }
     }
