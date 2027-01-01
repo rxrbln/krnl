@@ -27,7 +27,7 @@
 namespace vrtl {
 
 const option kProgramOptions[] = {
-    {"software", no_argument, nullptr, 0},
+    {"no-virt", no_argument, nullptr, 0},
     {"jit", no_argument, nullptr, 0},
     {"no-jit", no_argument, nullptr, 0},
     {"jit-stats", no_argument, nullptr, 0},
@@ -54,7 +54,7 @@ const char* const kProgramUsage =
     "x86 programs:\n"
     "  -f, --floppy FILE[,ro]          attach a floppy image (A:/B:)\n"
     "      --boot                      boot MBR/floppy from attached --disk / --floppy\n"
-    "      --software                  run in the software CPU, also where the host could virtualize (e.g. for unreal mode)\n"
+    "      --no-virt                   run x86 code in vrtl's own CPU, also where the host could virtualize (e.g. for unreal mode)\n"
     "      --no-jit                    interpret x86 code, do not translate it\n"
     "      --jit-stats                 print the counts of the translation at the end\n"
     "      --load-state FILE           restore VM/DOS snapshot before running\n"
@@ -136,7 +136,7 @@ bool Program::parse(const char* name, const char* value) {
     if (is("drive")) return drives.push_back(value), true;
     if (is("cdrom")) return cdroms.push_back(value), true;
     if (is("boot")) return boot = true;
-    if (is("software")) return software = true;
+    if (is("no-virt")) return software = true;
     if (is("jit-stats")) return jit_stats = true;
     if (parse_switch(name, "gameport", gameport) || parse_switch(name, "jit", jit)) return true;
     if (is("dpmi")) return dpmi = value[0] == 'a' ? 0 : value[1] == 'n' ? 1 : -1, in({"auto", "on", "off"});

@@ -120,11 +120,11 @@ def test_dos(console, _peer):
         console.run(f"vrtl {name}.COM")
         if step := console.status():
             raise RuntimeError(f"Step {step} of {name} failed")
-    console.run("vrtl --software --dpmi on DPMI16.COM" if PROTECTED else "vrtl --dpmi on DPMI16.COM")
+    console.run("vrtl --no-virt --dpmi on DPMI16.COM" if PROTECTED else "vrtl --dpmi on DPMI16.COM")
     if step := console.status():
         raise RuntimeError(f"Step {step} of DPMI16 failed")
     for name in ("GATETEST", "REALGP", "PM16TEST", "SEGCACHE", "CRTTEST"):
-        console.run(f"vrtl --software --dpmi off {name}.COM")
+        console.run(f"vrtl --no-virt --dpmi off {name}.COM")
         if step := console.status():
             raise RuntimeError(f"Step {step} of {name} (software) failed")
         if PROTECTED and name != "CRTTEST":  # its delays need the software CPU

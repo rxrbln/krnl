@@ -2,7 +2,7 @@
 ; Copyright (C) 2026 René Rebe <rene@exactco.de>
 ; SPDX-License-Identifier: GPL-2.0-only
 ; nasm -f bin -o gatetest.com gatetest.asm
-; vrtl --software --dpmi off gatetest.com
+; vrtl --no-virt --dpmi off gatetest.com
 
 cpu 386
 org 0x100

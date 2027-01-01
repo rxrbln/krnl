@@ -1,7 +1,7 @@
 ; Real-mode segment faults must restart at the faulting instruction without an error word.
 ; SPDX-License-Identifier: GPL-2.0-only
 ; nasm -f bin -o realgp.com realgp.asm
-; vrtl --software --dpmi off realgp.com
+; vrtl --no-virt --dpmi off realgp.com
 
 cpu 386
 org 0x100

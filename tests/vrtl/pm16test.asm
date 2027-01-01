@@ -3,7 +3,7 @@
 ; Copyright (C) 2026 René Rebe <rene@exactco.de>
 ; SPDX-License-Identifier: GPL-2.0-only
 ; nasm -f bin -o pm16test.com pm16test.asm
-; vrtl --software --dpmi off pm16test.com
+; vrtl --no-virt --dpmi off pm16test.com
 
 cpu 386
 org 0x100
