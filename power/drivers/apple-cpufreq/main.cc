@@ -4,7 +4,7 @@
 
 #include "abi/modinfo.h"
 #include "abi/platform.h"
-#include "common/apple_cpufreq.h"
+#include "domain.h"
 #include "common/fdt_prop.h"
 #include "common/klog.h"
 #include "common/mem.h"
@@ -31,6 +31,7 @@ constexpr char kServePath[] = "/dev/cpufreq";
 struct ClusterEntry {
     uint32_t           index = 0u;
     apple::ClusterDvfs dvfs{};
+    apple::Domain      domain{};
     char               compat[32]{};
 };
 
@@ -72,7 +73,7 @@ bool parse_u32(const char* s, size_t len, size_t& pos, uint32_t& out) {
     return true;
 }
 
-// Parses "cluster <n> pstate <p>" with optional surrounding whitespace / trailing newline.
+// Parses "cluster <n> pstate <p>" or "cluster <n> auto" with optional surrounding whitespace / trailing newline.
 bool parse_pstate_cmd(const char* s, size_t len, uint32_t& cluster_out, uint32_t& pstate_out) {
     while (len > 0u && (s[len - 1u] == '\n' || s[len - 1u] == '\r' || s[len - 1u] == ' ' || s[len - 1u] == '\t')) {
         --len;
@@ -81,8 +82,12 @@ bool parse_pstate_cmd(const char* s, size_t len, uint32_t& cluster_out, uint32_t
     (void)skip_ws(s, len, pos);
     if (!consume_word(s, len, pos, "cluster") || !skip_ws(s, len, pos)) return false;
     if (!parse_u32(s, len, pos, cluster_out) || !skip_ws(s, len, pos)) return false;
+    if (consume_word(s, len, pos, "auto")) {
+        pstate_out = UINT32_MAX;
+        return pos == len;
+    }
     if (!consume_word(s, len, pos, "pstate") || !skip_ws(s, len, pos)) return false;
-    if (!parse_u32(s, len, pos, pstate_out)) return false;
+    if (!parse_u32(s, len, pos, pstate_out) || pstate_out == UINT32_MAX) return false;
     return pos == len;
 }
 
@@ -101,13 +106,18 @@ public:
         }
 
         abi::IpcMsg msg{};
+        power::ClusterPoll poll;
         bool has_reply = false;
         uint32_t reply_id = 0u, reply_status = 0u, reply_len = 0u;
         uintptr_t reply_addr = 0u;
 
         for (;;) {
-            const int32_t r = usr::ipc_reply_and_recv(_ring, static_cast<uint32_t>(ep), &msg,
-                                                      has_reply, reply_id, reply_status, reply_addr, reply_len);
+            bool active = false;
+            for (const auto& c : _clusters) active |= c.domain.automatic;
+            const auto recv = poll.receive(_ring, msg, active, [&](auto& load) {
+                for (auto& c : _clusters) c.domain.update(c.dvfs, load);
+            });
+            const int32_t r = usr::ipc_reply_and_recv(_ring, recv, has_reply, reply_id, reply_status, reply_addr, reply_len);
             has_reply = false;
             reply_addr = 0u;
             reply_len = 0u;
@@ -155,14 +165,14 @@ private:
             const uint8_t tgt = c.dvfs.target_pstate();
             const uint8_t max_ps = c.dvfs.max_pstate();
             const uint64_t hz = c.dvfs.read_pll_hz();
-            const uint64_t khz = hz / 1000ULL;
+            const uint64_t khz = c.domain.khz[cur] ? c.domain.khz[cur] : hz / 1000ULL;
             const uint64_t ticks = c.dvfs.last_change_ticks();
             const char* compat = c.compat[0] ? c.compat : "apple,cluster-cpufreq";
-            (void)out.fmt("cluster%u compat=%s cur_ps=%u tgt_ps=%u max_ps=%u freq_khz=%llu pll_hz=%llu last_chg=%llu\n",
+            (void)out.fmt("cluster%u compat=%s cur_ps=%u tgt_ps=%u max_ps=%u freq_khz=%llu pll_hz=%llu last_chg=%llu governor=%s\n",
                           static_cast<unsigned>(c.index), compat,
                           static_cast<unsigned>(cur), static_cast<unsigned>(tgt), static_cast<unsigned>(max_ps),
                           static_cast<unsigned long long>(khz), static_cast<unsigned long long>(hz),
-                          static_cast<unsigned long long>(ticks));
+                          static_cast<unsigned long long>(ticks), c.domain.automatic ? "balanced" : "manual");
         }
     }
 
@@ -184,8 +194,14 @@ private:
         if (cluster_id >= _clusters.size()) return abi::kErrInval;
 
         ClusterEntry& target = _clusters[cluster_id];
+        if (pstate == UINT32_MAX) {
+            if (!target.domain.members) return abi::kErrInval;
+            target.domain.automatic = true;
+            return static_cast<int32_t>(msg.len);
+        }
         if (pstate > target.dvfs.max_pstate()) return abi::kErrInval;
         if (!target.dvfs.set_pstate(static_cast<uint8_t>(pstate))) return abi::kErrIo;
+        target.domain.automatic = false;
         return static_cast<int32_t>(msg.len);
     }
 
@@ -203,8 +219,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::init_heap(&ring);
 
     usr::Vec<ClusterEntry> clusters;
+    usr::Vec<abi::CpuTopo> topo;
+    if (!usr::read_topology(topo, [&](const char* path, usr::Vec<char>& out) { return usr::read_all(ring, path, out); }))
+        topo.clear();
+    apple::DomainTree tree(ring);
     usr::for_each_platform_dev(ring, [&](uint32_t dev_idx, const abi::PlatformDevInfo& dev) {
-        if (dev.mmio_va == 0u) return true;
+        if (!dev.mmio_va || dev.mmio_size < apple::kDvfsRegPllFactor + 8) return true;
         uint32_t dt_hz = 0u;
         (void)usr::dt_prop_u32(ring, dev_idx, "clock-frequency", dt_hz);
         const uint64_t ref_hz = dt_hz ? static_cast<uint64_t>(dt_hz)
@@ -214,10 +234,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         entry.index = static_cast<uint32_t>(clusters.size());
         copy_cstr(entry.compat, sizeof(entry.compat), dev.compat);
         if (entry.dvfs.init(static_cast<uintptr_t>(dev.mmio_va), dev.compat, ref_hz)) {
+            uint32_t handle;
+            if (!usr::str_eq(dev.compat, "apple,cluster-cpufreq") && usr::dt_prop_u32(ring, dev_idx, "phandle", handle))
+                (void)tree.discover(handle, topo, entry.dvfs.max_pstate(), entry.domain);
             (void)clusters.push(entry);
         }
         return true;
-    }, abi::kPlatformAppleCpufreq);
+    }, abi::kPlatformAppleCpufreq, 64); // Apple HAL publishes up to 64 platform devices.
 
     if (clusters.empty()) usr::exit(ring, 0);
 

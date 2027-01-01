@@ -2857,10 +2857,10 @@ $(USER_DIR)/apple-smc-power-drv.elf: power/drivers/apple-smc/main.cc user/common
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/apple-smc-power-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/apple-smc-power-drv.o $(USER_LIB)
 
-$(USER_DIR)/apple-cpufreq-drv.elf: power/drivers/apple-cpufreq/main.cc user/common/apple_cpufreq.h user/common/apple_rtkit.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/apple-cpufreq-drv.elf: power/drivers/apple-cpufreq/main.cc power/drivers/apple-cpufreq/domain.h user/common/apple_cpufreq.h user/common/apple_rtkit.h power/cpu/cluster_poll.h $(USER_DIR)/power_cpu_governor.o $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/apple-cpufreq-drv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/apple-cpufreq-drv.o $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $(USER_DIR)/apple-cpufreq-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/apple-cpufreq-drv.o $(USER_DIR)/power_cpu_governor.o $(USER_LIB)
 
 $(USER_DIR)/apple-pmp-hwmon-drv.elf: hwmon/drivers/apple-pmp/main.cc user/common/apple_rtkit.h user/common/apple_aop.h hwmon/core/hwmon.h $(HWMON_OBJS) $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

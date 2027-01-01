@@ -36,6 +36,19 @@ make ARCH=aarch64 PLATFORM=apple-silicon all
 | **Display (DCP & DCPext)** | `apple,dcp`, `apple,dcpext` (`t8122`–`t8142`) | `gpu/drivers/apple-dcp/{dcp.h,driver.cc}` (AFK/EPIC swap, DP-AV hotplug/EDID, boot-fb fallback) |
 | **GPU (AGX G13–G17)** | `apple,agx-t8103..t6051` | `gpu/drivers/apple-agx/` (G13–G17 caps, 16 KiB UAT; firmware 12.3/12.4/13.5 command interface on G13/G14, `docs/apple-agx.md`) |
 
+## Cluster frequency control
+
+`cat /dev/cpufreq` reports the current and requested P-state and governor for each cluster. The balanced governor
+uses a single snapshot of `/proc/cpuidle` every 100 ms. Each cluster serves the highest request from its own CPUs,
+rounded up to a supported frequency. The driver matches CPU hardware IDs to the boot tree's `performance-domains`
+and reads `opp-level` and `opp-hz` from the referenced top-level `operating-points-v2` table. It skips turbo, suspend,
+disabled and hardware-conditional entries. It leaves a cluster in manual mode if the layout or mapping is unknown
+or a transition fails. No automatic request is made while the current state is unknown.
+
+To hold a state on one cluster, use a hardware-control account and write, for example, `echo cluster 0 pstate 1 > /dev/cpufreq`.
+Use `echo cluster 0 auto > /dev/cpufreq` to resume automatic selection for that cluster. The other clusters keep their policies.
+Run `tests/host/apple-cpufreq/run.sh` for the device tree and register model.
+
 ## Boot & Display Notes
 
 - **m1n1 + U-Boot**: `m1n1` brings up the framebuffer (`simple-framebuffer`), PSCI secondary CPUs, and passes the flattened Devicetree in `x0`. `hal/aarch64/qemu-virt/hal.cc` detects `apple,aic`/`apple,aic2`/`apple,aic3` and `apple,s5l-uart` directly from the DTB and installs `hal_apple_vectors` so ARM Generic Timer and Fast-IPI FIQs are serviced cleanly.
