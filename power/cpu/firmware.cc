@@ -273,7 +273,7 @@ void FirmwarePerf::judge(Cpu& c, const Domain& d) {
 
 void FirmwarePerf::begin(const usr::Vec<char>& times) {
     each_cpu_time(times.begin(), times.end(), [&](uint32_t cpu, uint64_t busy, uint64_t idle, uint64_t brief) {
-        if (Cpu* const c = find(cpu)) c->sample(busy, idle, waiting(brief, preference_)), c->counted = false;
+        if (Cpu* const c = find(cpu)) c->load.sample(busy, idle, brief, preference_), c->counted = false;
     });
 }
 
@@ -284,7 +284,7 @@ void FirmwarePerf::step(const usr::Vec<char>& times) {
         if (!c) return;
         Domain& d = domains_[c->group];
         if (autonomous(d) || d.dead()) return;
-        c->sample(busy, idle, waiting(brief, preference_));
+        c->load.sample(busy, idle, brief, preference_);
         judge(*c, d);
         if (c->load.needed() > d.want) d.want = c->load.needed();
     });

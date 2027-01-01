@@ -49,7 +49,6 @@ private:
         bool counted = false;   // actual and base are of the last sample
         uint64_t actual = 0, base = 0;
         LoadMeter load;
-        void sample(uint64_t busy, uint64_t idle, uint64_t wait) { load.sample(busy + wait, idle > wait ? idle - wait : 0); }
     };
     // CPUs that change their speed together: cpus_[first] and the following ones.
     struct Domain {

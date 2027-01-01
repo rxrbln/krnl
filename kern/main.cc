@@ -1718,6 +1718,12 @@ const hal::KernelCallbacks g_callbacks{
     .alloc_pt_block = [](size_t pages) { return g_pmm.alloc_aligned(pages, kern::PageUse::kPageTable); },
     .free_pt_block = [](hal::PhysAddr pa, size_t pages) { g_pmm.free_contiguous(pa, pages); },
     .tlb_shootdown_all = tlb_shootdown_all,
+    .cpu_times = [](hal::CpuTimes* out, size_t count) {
+        KernLockGuard guard;
+        const uint64_t now = g_hal->timer_now();
+        for (size_t i = 0; i < count; ++i)
+            out[i] = i < g_cpu_limit && g_online_cpus.test(i) ? cpu_times(g_per_cpu[i], now) : hal::CpuTimes{};
+    },
 };
 
 // A kernel device mapping made after the first address space exists reaches the device from that one too. With a large
