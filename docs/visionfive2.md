@@ -81,6 +81,7 @@ reaches the page allocator.
 `scripts/mk_vf2_sd.sh DEVICE [BUILD_DIR] [FIRMWARE_DIR]` recreates the whole GPT SD card
 (downloading the StarFive SPL/U-Boot payloads if needed) and copies `krnl.bin`,
 `visionfive2.dtb`, `vf2go.bin`, `vf2_uEnv.txt` and `vf2.itb` to the FAT partition.
+Downloaded payloads must have the SHA-256 digests of the v6.0.0 release; files that are there already are taken as they are.
 
 ## What the HAL/board does
 

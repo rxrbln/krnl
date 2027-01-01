@@ -17,7 +17,7 @@ rm -rf "$work" "$out"
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 start=2048 # sector of the partition
-uuid=$(cat /proc/sys/kernel/random/uuid)
+uuid=${KRNL_DISK_UUID:-$(cat /proc/sys/kernel/random/uuid)} # with SOURCE_DATE_EPOCH also the same image again
 
 cp -a "$root" "$work/root"
 rm -f "$work/root/etc/seq.txt" "$work/root/etc/hello.txt" "$work/root/etc/posix.sh" # of the tests
@@ -65,10 +65,10 @@ for dir; do
     cp -r "$dir" "$work/root/dos/$name"
 done
 
-mke2fs -q -t ext2 -b 4096 -O none,filetype -L krnl -U "$uuid" -E root_owner=0:0 -F -d "$work/root" "$work/ext2.img" $((mib - 1))M
-# The files belong to the user who built them, secrets must not.
+mke2fs -q -t ext2 -b 4096 -O none,filetype -L krnl -U "$uuid" -E hash_seed="$uuid" -F -d "$work/root" "$work/ext2.img" $((mib - 1))M
+python3 "$(dirname "$0")/ext2-root-owner.py" "$work/ext2.img" "$work/root" mke2fs
 if [ -n "$network" ]; then
-    printf 'sif /etc/network uid 0\nsif /etc/network gid 0\nsif /etc/network mode 0100600\n' | debugfs -w -f - "$work/ext2.img" > /dev/null 2>&1
+    printf 'sif /etc/network mode 0100600\n' | debugfs -w -f - "$work/ext2.img" > /dev/null 2>&1
     debugfs -R 'stat /etc/network' "$work/ext2.img" 2>/dev/null | grep -q 'Mode: *0600.*' || { echo "/etc/network is not protected" >&2; exit 1; }
 fi
 
@@ -77,6 +77,7 @@ grub-mkimage -O i386-pc -d "$g" -p '(,msdos1)/boot/grub' -o "$work/core.img" \
 [ "$(stat -c %s "$work/core.img")" -le $(((start - 1) * 512)) ] || { echo "GRUB does not fit before the partition" >&2; exit 1; }
 truncate -s "${mib}M" "$work/disk.img"
 printf '%s,,L,*\n' $start | sfdisk -q --label dos "$work/disk.img"
+sfdisk -q --disk-id "$work/disk.img" "0x${uuid%%-*}"
 # Boot code without the partition table; it loads the core image from sector 1 and does not trust a wrong drive number.
 dd if="$g/boot.img" of="$work/disk.img" bs=1 count=440 conv=notrunc status=none
 printf '\220\220' | dd of="$work/disk.img" bs=1 seek=102 conv=notrunc status=none

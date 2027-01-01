@@ -988,7 +988,7 @@ $(BUILD_DIR)/krnl_bz.pe: $(BUILD_DIR)/hal/bzimage_entry.o $(HAL_OBJS) $(KERN_LIB
 	@mkdir -p $(dir $@)
 	$(LLDLINK) /subsystem:native /entry:bzimage_entry_32 /base:0x100000 /fixed:no /nodefaultlib /opt:ref /out:$@ $(BUILD_DIR)/hal/bzimage_entry.o $(HAL_OBJS) $(KERN_LIB)
 
-$(BUILD_DIR)/krnl.bzImage $(BUILD_DIR)/krnl64.elf: $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl_bz.pe scripts/mk_bzimage64.py
+$(BUILD_DIR)/krnl.bzImage $(BUILD_DIR)/krnl64.elf &: $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl_bz.pe scripts/mk_bzimage64.py
 	python3 scripts/mk_bzimage64.py $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl_bz.pe $(BUILD_DIR)/krnl.bzImage $(BUILD_DIR)/krnl64.elf
 
 run: $(TARGET) $(DISK_IMG)
@@ -1509,7 +1509,8 @@ endif
 	@cp assets/ca-certificates.crt $(IMAGE_DIR)/ext2root/etc/ssl/certs/ca-certificates.crt
 	@mkdir -p $(IMAGE_DIR)/ext2root/lib/firmware/bnx2
 	@cp $(BNX2_FILES) $(IMAGE_DIR)/ext2root/lib/firmware/bnx2/
-	@$(MKE2FS) -q -t ext2 -b 4096 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
+	@$(MKE2FS) -q -t ext2 -b 4096 -O none,filetype $(if $(KRNL_DISK_UUID),-U $(KRNL_DISK_UUID) -E hash_seed=$(KRNL_DISK_UUID)) -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
+	@python3 scripts/ext2-root-owner.py $(IMAGE_DIR)/ext2.img $(IMAGE_DIR)/ext2root $(MKE2FS)
 	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(bytes(16)+p2+bytes(32)+b"\x55\xaa"); f.close()'
 
@@ -2234,6 +2235,7 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@mkdir -p build/pxe-ext2/etc/ssl/certs
 	@cp assets/ca-certificates.crt build/pxe-ext2/etc/ssl/certs/ca-certificates.crt
 	@$(MKE2FS) -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 2048
+	@python3 scripts/ext2-root-owner.py build/pxe/ext2-net.img build/pxe-ext2 $(MKE2FS)
 
 run-pxe: pxe-stage
 	qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \

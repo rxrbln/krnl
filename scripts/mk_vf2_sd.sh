@@ -19,15 +19,16 @@ done
 spl=$fw/u-boot-spl.bin.normal.out
 payload=$fw/visionfive2_fw_payload.img
 mkdir -p "$fw"
-if [ ! -f "$spl" ] || [ ! -f "$payload" ]; then
-    base=https://github.com/starfive-tech/VisionFive2/releases/download/JH7110_VF2_6.12_v6.0.0
-    if [ ! -f "$spl" ]; then
-        curl -fL -o "$spl.part" "$base/u-boot-spl.bin.normal.out" && mv -f "$spl.part" "$spl"
-    fi
-    if [ ! -f "$payload" ]; then
-        curl -fL -o "$payload.part" "$base/visionfive2_fw_payload.img" && mv -f "$payload.part" "$payload"
-    fi
-fi
+base=https://github.com/starfive-tech/VisionFive2/releases/download/JH7110_VF2_6.12_v6.0.0
+# What is not there is downloaded and has to have the digest of the release; a file of one's own is taken as it is.
+get() {
+    [ -f "$1" ] && return
+    curl -fL -o "$1.part" "$base/${1##*/}"
+    echo "$2  $1.part" | sha256sum -c --quiet || { rm -f "$1.part"; exit 1; }
+    mv -f "$1.part" "$1"
+}
+get "$spl" 219cd0860f16ffb775b51bdba8bb46543396288ac574a48f23125df7f67392cd
+get "$payload" 089d190bff4d8edcc55eaf42faa7af2fa7dda36080068490f31bd2544ea918c4
 
 echo "Writing GPT boot firmware and FAT kernel partition to $dev ..."
 sgdisk --zap-all "$dev" >/dev/null
