@@ -112,11 +112,12 @@ uses the 4-bit bus at 25 MHz and transfers blocks through the controller FIFO (n
 
 `net-srv` configures the GMAC0 interface by DHCP; the board obtains e.g. `192.168.10.210`
 on a local `192.168.10.0/24` LAN. `sshd` is started by `init` as a boot module and listens on
-TCP port 2222 with `none` authentication unless `-w`/`SSHPASS` enables a password. Example:
+TCP port 22, or that of `sshd.port=`, with the password `test` unless there is another ([remote-login.md](remote-login.md)).
+Example with `sshd.port=2222`:
 
 ```sh
 ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -o PreferredAuthentications=none root@192.168.10.210 'echo hi'
+    root@192.168.10.210 'echo hi'
 ```
 
 `sshd` runs `sftp-server` from the root file system for the SFTP subsystem (version 3), which `sftp`

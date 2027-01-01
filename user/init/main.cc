@@ -507,7 +507,7 @@ int32_t start_sshd(abi::IoRing& ring, bool ext2_is_root) {
     (void)usr::read_cmdline(ring, cmdline);
 
     char port[16] = "22";
-    char pass[64] = "test";
+    char pass[64]{};
     bool force_login = false;
     bool disabled = false;
     if (!cmdline.empty()) {
@@ -539,6 +539,7 @@ int32_t start_sshd(abi::IoRing& ring, bool ext2_is_root) {
     const char* auth_keys = file_exists(ring, "/etc/ssh/authorized_keys") ? "/etc/ssh/authorized_keys"
                           : file_exists(ring, "/ext2/etc/ssh/authorized_keys") ? "/ext2/etc/ssh/authorized_keys"
                           : nullptr;
+    if (!pass[0] && !auth_keys) __builtin_memcpy(pass, "test", 5); // the default, as rshd's; who installs keys wants only these
     const bool use_sys_auth = force_login || file_exists(ring, "/etc/shadow") || file_exists(ring, "/ext2/etc/shadow");
 
     const char* argv[12]{};
@@ -557,8 +558,10 @@ int32_t start_sshd(abi::IoRing& ring, bool ext2_is_root) {
     } else {
         argv[argc++] = "-u";
         argv[argc++] = "root";
-        argv[argc++] = "-w";
-        argv[argc++] = pass;
+        if (pass[0]) {
+            argv[argc++] = "-w";
+            argv[argc++] = pass;
+        }
     }
     const int32_t pid = spawn_elf_daemon(ring, bin, abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, argv, argc);
     for (size_t k = 0; k < sizeof(pass); ++k) pass[k] = '\0';

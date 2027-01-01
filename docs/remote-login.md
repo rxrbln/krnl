@@ -29,6 +29,10 @@ rshd.disable
 The real-mode bzImage setup path (SeaBIOS/QEMU `-kernel`, GRUB `linux16`) copies at most 127
 characters. The UEFI, boot-protocol and Multiboot paths take up to 255.
 
+init starts `sshd` (port 22, `sshd.port=`) for `root` with `sshd.password=`, or else `rshd.password=`, or else the same password `test`.
+If there is a file `/etc/ssh/authorized_keys` and no password is passed, only these keys log in. With `/etc/shadow` or `sshd.login`
+every user has their own password. `sshd.disable` turns it off.
+
 ## 2. Network
 
 - net-srv takes its address from DHCP (`cat /dev/net/ip` shows it). The board must be
