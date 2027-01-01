@@ -46,9 +46,16 @@ constexpr int kBlends = 15;
 // To linear light or back to sRGB by the curves of IEC 61966-2-1, on colours that are not premultiplied
 enum class Space : uint8_t { Linear, Srgb };
 
+// amplitude * C ^ exponent + offset for the channels of a colour that is not premultiplied, cut off to 0 to 1
+struct Transfer {
+    float amplitude[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float exponent[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float offset[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+};
+
 // One step: what is done, its numbers, and to what. No code.
 struct Effect {
-    enum class Kind : uint8_t { Blur, Matrix, Offset, Flood, Composite, Blend, Space, Caller }; // Caller: see Steps, not on the GPU
+    enum class Kind : uint8_t { Blur, Matrix, Offset, Flood, Composite, Blend, Space, Transfer, Caller }; // Caller: see Steps, not on the GPU
     static constexpr int kBefore = -2; // the result of the step before, of the first one the source
     static constexpr int kSource = -1;
 
@@ -65,6 +72,7 @@ struct Effect {
     Offset    offset;
     Flood     flood;
     Composite composite;
+    Transfer  transfer;
 
     static Effect of(const Blur& b) { Effect e; e.blur = b; return e; }
     static Effect of(const Matrix& m) { Effect e; e.kind = Kind::Matrix; e.matrix = m; return e; }
@@ -73,6 +81,7 @@ struct Effect {
     static Effect of(const Composite& c) { Effect e; e.kind = Kind::Composite; e.composite = c; return e; }
     static Effect of(gfx::Blend b) { Effect e; e.kind = Kind::Blend; e.blend = b; return e; }
     static Effect of_caller(int takes) { Effect e; e.kind = Kind::Caller; e.takes = static_cast<uint8_t>(takes < 0 ? 0 : takes > 2 ? 2 : takes); return e; }
+    static Effect of(const Transfer& t) { Effect e; e.kind = Kind::Transfer; e.transfer = t; return e; }
     static Effect of(Space s) { Effect e; e.kind = Kind::Space; e.space = s; return e; }
 
     // Distance in pixels over which it spreads colour

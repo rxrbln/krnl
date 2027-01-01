@@ -25,4 +25,15 @@ inline pixel::CompositeNumbers numbers_of(const Composite& c) {
     return {{f[0], f[1], f[2], f[3]}, {f[4], f[5]}};
 }
 
+inline pixel::TransferNumbers numbers_of(const Transfer& t) {
+    pixel::TransferNumbers n;
+    for (size_t k = 0; k < 4; ++k) {
+        const bool flat = t.exponent[k] == 0.0f; // pow(0, 0) is not defined in GLSL
+        n.amplitude[k] = flat ? 0.0f : t.amplitude[k];
+        n.exponent[k] = flat ? 1.0f : t.exponent[k];
+        n.offset[k] = t.offset[k] + (flat ? t.amplitude[k] : 0.0f);
+    }
+    return n;
+}
+
 } // namespace gfx

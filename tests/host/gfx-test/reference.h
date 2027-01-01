@@ -195,6 +195,19 @@ inline Plane reference_graph(const Plane& src, const std::vector<gfx::Effect>& g
             });
             break;
         }
+        case Effect::Kind::Transfer: {
+            const Plane& in = input(0);
+            each([&](size_t at) {
+                const double a = in.v[at + 3] / 255.0;
+                double c[4];
+                for (size_t k = 4; k-- > 0;) {
+                    const double v = k == 3 ? a : a > 0.0 ? in.v[at + k] / 255.0 / a : 0.0, y = static_cast<double>(e.transfer.exponent[k]);
+                    c[k] = std::clamp(static_cast<double>(e.transfer.amplitude[k]) * std::pow(v, y) + static_cast<double>(e.transfer.offset[k]), 0.0, 1.0);
+                    out.v[at + k] = 255.0 * (k == 3 ? c[3] : c[k] * c[3]);
+                }
+            });
+            break;
+        }
         case Effect::Kind::Space: {
             const Plane& in = input(0);
             each([&](size_t at) {

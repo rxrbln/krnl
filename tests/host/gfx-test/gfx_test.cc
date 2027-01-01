@@ -234,6 +234,7 @@ void numbers_for(pixel::MatrixNumbers& n) {
     for (size_t i = 0; i < 20; ++i) n.matrix[i % 5][i / 5] = m[i];
 }
 void numbers_for(pixel::CompositeNumbers& n) { n = {{0.6f, -0.3f, 0.9f, -0.8f}, {0.4f, 0.05f}}; }
+void numbers_for(pixel::TransferNumbers& n) { n = {{1.0f, 0.8f, -1.0f, 1.0f}, {2.2f, 0.45f, 1.0f, 1.3f}, {0.0f, 0.1f, 1.0f, 0.0f}}; }
 template <class N> void numbers_for(N&) { static_assert(sizeof(N) == 1, "its numbers are missing"); }
 
 template <int N, class T, class F> void with_inputs(F f, T* out, const std::vector<T>* in) {

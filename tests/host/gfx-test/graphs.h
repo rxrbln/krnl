@@ -65,6 +65,8 @@ inline std::vector<GraphCase> graph_cases() {
         add("blend mode " + std::to_string(b), {Effect::of(Offset{11, 7}), step(Effect::of(static_cast<Blend>(b)), 0)});
     for (const int dx : {-13, 13, -13}) // three areas, see add()
         add("edges repeated after an offset", {Effect::of(Offset{dx, -1}), blur(0.6f, Edge::Repeat)});
+    add("curves", {Effect::of(Transfer{{1.0f, 0.8f, -1.0f, 0.9f}, {2.2f, 0.45f, 1.0f, 0.7f}, {0.0f, 0.1f, 1.0f, 0.05f}})});
+    add("flat and falling curves", {Effect::of(Transfer{{0.4f, 0.2f, -0.5f, 1.0f}, {0.0f, -0.5f, 0.0f, 0.0f}, {0.1f, 0.0f, 0.7f, -0.2f}})});
     add("unused steps", {Effect::of(Offset{2, 2}), step(blur(3.0f), 0), step(Effect::of(Matrix{}), Effect::kSource)});
     add("nothing left", {cut(blur(2.0f), {70, 0, 80, 10}), Effect::of(Offset{0, 1})});
     add("moved away", {Effect::of(Offset{1000000000, -1000000000})});

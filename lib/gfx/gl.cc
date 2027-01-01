@@ -765,6 +765,11 @@ Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effe
             s = single(what_of(Pixel::kMatrix), a, own.kept, &c, next);
             break;
         }
+        case Effect::Kind::Transfer: {
+            const pixel::TransferNumbers c = numbers_of(e.transfer);
+            s = single(what_of(Pixel::kTransfer), a, own.kept, &c, next);
+            break;
+        }
         case Effect::Kind::Space: s = single(what_of(e.space == Space::Linear ? Pixel::kTo_linear : Pixel::kTo_srgb), a, own.kept, nullptr, next); break;
         case Effect::Kind::Flood: s = flood(own.kept, e.flood, next); break;
         case Effect::Kind::Composite: {
