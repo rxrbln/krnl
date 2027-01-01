@@ -240,6 +240,7 @@ public:
     // call. Returns false for damaged data and for frames that are not supported.
     template<class Sink> bool decode(const uint8_t* data, size_t size, Sink&& sink) {
         size_t pos = 0;
+        pictures_ = 0;
         while (pos < size) {
             const uint8_t head = data[pos++];
             const int type = (head >> 3) & 15;
@@ -285,6 +286,10 @@ public:
     const Usage& usage() const { return use_; }
 
 private:
+    // A temporal unit fills at most the 8 reference slots and shows one picture of each of the 4 spatial layers.
+    // Without a limit a few bytes for each large empty picture would keep the decoder busy for hours.
+    static constexpr int kMaxPicturesPerPacket = 16;
+
     enum ObuType {
         OBU_SEQUENCE_HEADER = 1, OBU_TEMPORAL_DELIMITER, OBU_FRAME_HEADER, OBU_TILE_GROUP, OBU_METADATA, OBU_FRAME,
         OBU_REDUNDANT_FRAME_HEADER,
@@ -327,6 +332,7 @@ private:
                 for (Picture*& s : slots_) s = nullptr;
                 return false;
             }
+            if (++pictures_ > kMaxPicturesPerPacket) return false;
             if (hdr_.show_existing) return type != OBU_FRAME && show_existing(shown);
             start_frame();
             have_frame_ = true;
@@ -1812,6 +1818,7 @@ private:
     SequenceHeader seq_;
     FrameHeader hdr_;
     bool have_seq_ = false, have_frame_ = false;
+    int pictures_ = 0; // of this packet
     std::vector<std::unique_ptr<Picture>> pool_;
     Picture* slots_[8] = {};
     Picture* cur_ = nullptr;

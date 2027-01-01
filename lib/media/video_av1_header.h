@@ -284,7 +284,7 @@ private:
     bool parse_size(BitReader& br, const SequenceHeader& seq, bool size_override) {
         upscaled_width = size_override ? br.read(seq.width_bits) + 1 : seq.max_width;
         height = size_override ? br.read(seq.height_bits) + 1 : seq.max_height;
-        if (upscaled_width > seq.max_width || height > seq.max_height) return false;
+        // SVT-AV1 writes frames that are larger than the sequence allows, other decoders take them
         if (static_cast<uint64_t>(upscaled_width) * height > kMaxPictureSamples) return false;
         if (seq.superres && br.read(1)) superres_denom = static_cast<uint8_t>(br.read(3) + 9);
         width = (upscaled_width * 8 + superres_denom / 2) / superres_denom;

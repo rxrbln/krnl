@@ -43,10 +43,10 @@ struct RgbMatrix {
             set(2, 0, luma, 0);
             return;
         }
-        if (matrix == 8) { // YCgCo
-            set(0, luma, -chroma, chroma);
-            set(1, luma, chroma, 0);
-            set(2, luma, -chroma, -chroma);
+        if (matrix == 8) { // YCgCo, made of RGB that has its range already
+            set(0, luma, -luma, luma);
+            set(1, luma, luma, 0);
+            set(2, luma, -luma, -luma);
             return;
         }
         double kr = 0.299, kb = 0.114;

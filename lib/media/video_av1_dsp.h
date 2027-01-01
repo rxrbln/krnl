@@ -135,7 +135,8 @@ struct Lanes16 {
                       (madd(zip_hi(a, b), e) + madd(zip_hi(c, d), f) + r) >> 12);
     }
     AV1_INLINE V twice(V a) const { return add_sat(a, a); }
-    static AV1_INLINE V shift_round(V a, int n) { return n ? ((a >> (n - 1)) + 1) >> 1 : a; }
+    // The sum a + (1 << (n - 1)) could leave the lane
+    static AV1_INLINE V shift_round(V a, int n) { return n ? (a >> n) + ((a >> (n - 1)) & 1) : a; }
 };
 
 // Products that overflow appear in damaged streams only
@@ -161,7 +162,8 @@ struct Lanes32 {
         return wadd(wadd(wadd(wmul(a, ca), wmul(b, cb)), wadd(wmul(c, cc), wmul(d, cd))), splat32(2048)) >> 12;
     }
     AV1_INLINE V twice(V a) const { return wadd(a, a); }
-    static AV1_INLINE V shift_round(V a, int n) { return n ? ((a >> (n - 1)) + 1) >> 1 : a; }
+    // The sum a + (1 << (n - 1)) could leave the lane
+    static AV1_INLINE V shift_round(V a, int n) { return n ? (a >> n) + ((a >> (n - 1)) & 1) : a; }
 };
 
 template<class L> struct Transform {
