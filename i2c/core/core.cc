@@ -41,6 +41,8 @@ int32_t native_retry(Adapter& ad, uint16_t addr, uint16_t flags, bool read, uint
         r = ad.ops->smbus_xfer(ad, addr, flags, read, cmd, op, data);
         if (r != abi::kI2cErrArbLost) break;
     }
+    const bool counted = (op == SmbusOp::kBlockData && read) || op == SmbusOp::kBlockProcCall;
+    if (r >= 0 && counted && (data->block[0] == 0 || data->block[0] > kBlockMax)) return abi::kI2cErrProto;
     return r;
 }
 
@@ -285,7 +287,8 @@ int32_t transfer(Adapter& ad, Msg* msgs, size_t n) {
         r = ad.ops->master_xfer(ad, msgs, n);
         if (r != abi::kI2cErrArbLost) break;
     }
-    return r;
+    if (r < 0) return r;
+    return r == static_cast<int32_t>(n) ? r : abi::kI2cErrProto;
 }
 
 int32_t smbus_xfer(Adapter& ad, uint16_t addr, uint16_t flags, bool read, uint8_t cmd, SmbusOp op,

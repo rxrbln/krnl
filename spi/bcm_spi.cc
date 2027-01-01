@@ -82,11 +82,15 @@ bool BcmSpi::transfer(const uint8_t* tx, uint8_t* rx, size_t len, uint8_t chip_s
         }
     }
 
+    bool done = false;
     for (uint32_t i = 0; i < kMaxStall; ++i) {
-        if (rd(kRegCs) & kCsDone) break;
+        if (rd(kRegCs) & kCsDone) {
+            done = true;
+            break;
+        }
     }
     wr(kRegCs, ctl);
-    return true;
+    return done;
 }
 
 bool BcmSpi::dma_prepare(uint32_t len, uint8_t chip_select) {

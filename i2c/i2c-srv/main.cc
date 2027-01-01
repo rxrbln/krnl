@@ -427,6 +427,7 @@ int32_t run_smbus(Bus& b, const abi::I2cReq& r, const uint8_t* payload, Fid& f) 
             out[n++] = static_cast<uint8_t>(d.word >> 8);
         }
     } else if (op != i2c::SmbusOp::kQuick && (rd || op == i2c::SmbusOp::kBlockProcCall)) {
+        if (d.block[0] < 1 || d.block[0] > i2c::kBlockMax) return abi::kI2cErrProto;
         for (uint32_t i = 0; i < d.block[0]; ++i) out[n++] = d.block[1 + i];
     }
     set_resp(f, 0, out, n);
