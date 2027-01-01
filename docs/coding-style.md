@@ -71,8 +71,9 @@ Decided by the maintainer on 2026-12-17, for the kernel, servers, libraries, com
 
 ## Text Is UTF-8
 
-Decided by the maintainer on 2026-12-24: krnl is natively UTF-8 throughout, in the kernel, services, file systems, consoles, shells, libc
-and the tools of rivr. There is no locale and no other encoding to choose.
+Decided by the maintainer on 2026-12-24: krnl is natively UTF-8 throughout its API and codebase — in the kernel ABI, services, file systems,
+consoles, shells, libc and the tools of rivr. There is no locale and no other encoding to choose. `lib/unicode/` is the canonical upstream
+library (mirrored byte-for-byte into `rivr/lib/unicode/` via `rivr/tests/unicode-copy.sh` and guarded by `lib/unicode/copy.h`).
 
 - Never drop, replace or stop at bytes from 0x80 on. A filter for what a terminal or a log can show is `utf8::printable()`, not `c >= 32 && c < 127`.
 - The kernel passes names and text on as bytes. Only code that shows, edits, matches or converts text looks at characters.

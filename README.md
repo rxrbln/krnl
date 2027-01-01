@@ -8,6 +8,7 @@ A minimal, portable, **multi-server, multi-kernel** operating system written in 
 - **No Legacy Bloat:** Expose one clean, canonical interface per subsystem rather than duplicating compatibility shims (e.g., ALSA-style `/dev/snd/pcmC<N>D0p` + `/dev/snd/controlC<N>` without legacy OSS aliases).
 - **Per-ISA Portability:** A single microkernel (`libkern.a`) compiles once per ISA and links against board-specific HALs through a fixed-width, word-size-agnostic ABI (`hal::HalOps`, `hal::BootInfo`).
 - **Capability Security:** Isolated user-space servers with kernel-enforced capability FDs (`OpCode::kCap`), monotonic privilege attenuation, and per-process private namespaces (`bind`/`mount`).
+- **Native UTF-8 Throughout:** All kernel, server, filesystem, console, libc, and Rivr APIs and codebases are natively UTF-8 with no locale switching, sharing `lib/unicode` (`include/abi/utf8.h`, mirrored into `rivr/lib/unicode`). Non-UTF-8 encodings are converted strictly at external boundaries (see [docs/coding-style.md](docs/coding-style.md#text-is-utf-8)).
 
 ## Architecture
 
