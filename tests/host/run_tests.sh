@@ -200,6 +200,7 @@ rm -f $B/vc4.caps
 sel vc4_draw && VC4_CAPS_OUT=$PWD/$B/vc4.caps check vc4_draw sh gpu/drivers/bcm-vc4/test/run_draw.sh
 [ -x $B/gl_glsl_test ] && [ -s $B/vc4.caps ] && sel vc4_draw && check "gl_glsl_test bcm-vc4 caps" $B/gl_glsl_test caps $B/vc4.caps -v21
 # Headphone jack and random numbers of the Raspberry Pi against register models
+sel bcm_clock && check bcm_clock sh tests/host/bcm-clock/run.sh
 built bcm_pwm tests/host/bcm-pwm/build.sh && check bcm_pwm objs/host/bcm-pwm/bcm_pwm_test
 built bcm_hdmi tests/host/bcm-hdmi/build.sh && check bcm_hdmi objs/host/bcm-hdmi/bcm_hdmi_test
 # CI20: clock, supplies and reset of the Wi-Fi chip against register models

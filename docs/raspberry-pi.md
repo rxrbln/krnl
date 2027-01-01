@@ -181,7 +181,15 @@ and the driver writes silence behind it. `tests/host/bcm-hdmi` has a model of th
 
 **Temperature and CPU clock** (`hwmon/drivers/bcm-temp`): asks the firmware through the mailbox. `sensors`
 shows the temperature and the limit where the firmware slows the cores down. `/dev/cpufreq` has the clock of the cores and
-its range; writing one, such as `600M`, asks the firmware for it.
+its range and the active governor.
+
+With a variable firmware range and a temperature limit, `bcm-temp` starts in `balanced` mode. Every 100 ms it uses the
+shared CPU governor and requests the highest frequency needed by any core. The firmware still controls the voltage and
+the actual rate. At the firmware temperature limit or without a valid temperature, the driver requests the minimum rate
+until the chip is more than 5 °C below the limit. Fixed clocks, missing limits and failed rate changes leave it in manual mode.
+
+A successful write such as `echo 600M > /dev/cpufreq` holds a manual request. Use `echo auto > /dev/cpufreq` to resume
+scaling. Both require hardware control permission. Run `tests/host/bcm-clock/run.sh` to test the policy with simulated firmware.
 
 The kernel and several drivers use the same mailbox, and one may take the answer of another from its FIFO. Whoever waits
 therefore also looks at the response code in its own buffer (`include/hal/bcm_mbox.h`).
