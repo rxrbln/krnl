@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../../rivr/lib/deflate/inflate.h"
 #include "abi/endian.h"
 
 namespace usr {
@@ -40,181 +41,9 @@ inline uint64_t rotl64(uint64_t x, uint32_t r) {
 // RFC 1951 (DEFLATE) + RFC 1950 (zlib) internals
 // ---------------------------------------------------------------------------
 
-struct DeflateBitReader {
-    const uint8_t* src;
-    size_t         len;
-    size_t         pos;
-    uint64_t       bitbuf;
-    uint32_t       bitcnt;
-
-    void fill() {
-        while (bitcnt <= 56u && pos < len) {
-            bitbuf |= static_cast<uint64_t>(src[pos++]) << bitcnt;
-            bitcnt += 8u;
-        }
-    }
-
-    bool read_bits(uint32_t n, uint32_t* out) {
-        if (n == 0u) {
-            *out = 0u;
-            return true;
-        }
-        if (bitcnt < n) {
-            fill();
-            if (bitcnt < n) return false;
-        }
-        *out = static_cast<uint32_t>(bitbuf & ((1ULL << n) - 1ULL));
-        bitbuf >>= n;
-        bitcnt -= n;
-        return true;
-    }
-
-    void align_byte() {
-        const uint32_t drop = bitcnt & 7u;
-        bitbuf >>= drop;
-        bitcnt -= drop;
-        const size_t whole = bitcnt >> 3;
-        pos -= whole;
-        bitbuf = 0u;
-        bitcnt = 0u;
-    }
-};
-
-struct DeflateHuffTable {
-    static constexpr uint32_t kMaxBits  = 15u;
-    static constexpr uint32_t kFastBits = 9u;
-    static constexpr uint32_t kFastSize = 1u << kFastBits;
-    static constexpr uint32_t kFastMask = kFastSize - 1u;
-    uint16_t count[kMaxBits + 1u];
-    uint16_t symbol[288];
-    uint16_t fast_lut[kFastSize]; // (symbol << 4) | bit_len for 1..9 bit codes; 0 = 10..15 bit slow path
-
-    bool build(const uint8_t* lengths, uint32_t num_syms) {
-        if (num_syms > 288u) return false;
-        for (uint32_t i = 0u; i <= kMaxBits; ++i) count[i] = 0u;
-        for (uint32_t i = 0u; i < kFastSize; ++i) fast_lut[i] = 0u;
-        for (uint32_t i = 0u; i < num_syms; ++i) {
-            if (lengths[i] > kMaxBits) return false;
-            if (lengths[i] != 0u) ++count[lengths[i]];
-        }
-        int32_t left = 1;
-        for (uint32_t len = 1u; len <= kMaxBits; ++len) {
-            left <<= 1;
-            left -= static_cast<int32_t>(count[len]);
-            if (left < 0) return false;
-        }
-        uint16_t offs[kMaxBits + 1u];
-        uint32_t next_code[kMaxBits + 1u];
-        offs[1] = 0u;
-        uint32_t code = 0u;
-        for (uint32_t len = 1u; len <= kMaxBits; ++len) {
-            if (len < kMaxBits) {
-                offs[len + 1u] = static_cast<uint16_t>(offs[len] + count[len]);
-            }
-            code = (code + count[len - 1u]) << 1;
-            next_code[len] = code;
-        }
-        for (uint32_t i = 0u; i < num_syms; ++i) {
-            const uint32_t len = lengths[i];
-            if (len != 0u) {
-                symbol[offs[len]++] = static_cast<uint16_t>(i);
-                if (len <= kFastBits) {
-                    const uint32_t c = next_code[len]++;
-                    uint32_t rev = 0u;
-                    for (uint32_t b = 0u; b < len; ++b) {
-                        rev = (rev << 1) | ((c >> b) & 1u);
-                    }
-                    const uint16_t entry = static_cast<uint16_t>((i << 4) | len);
-                    const uint32_t step = 1u << len;
-                    for (uint32_t idx = rev; idx < kFastSize; idx += step) {
-                        fast_lut[idx] = entry;
-                    }
-                }
-            }
-        }
-        return true;
-    }
-
-    bool decode(DeflateBitReader& br, uint16_t* out) const {
-        if (br.bitcnt < kFastBits) br.fill();
-        const uint16_t entry = fast_lut[br.bitbuf & kFastMask];
-        const uint32_t fast_len = entry & 0x0Fu;
-        if (fast_len != 0u && fast_len <= br.bitcnt) {
-            br.bitbuf >>= fast_len;
-            br.bitcnt -= fast_len;
-            *out = static_cast<uint16_t>(entry >> 4);
-            return true;
-        }
-        int32_t code = 0;
-        int32_t first = 0;
-        int32_t index = 0;
-        for (uint32_t len = 1u; len <= kMaxBits; ++len) {
-            uint32_t b = 0u;
-            if (!br.read_bits(1u, &b)) return false;
-            code |= static_cast<int32_t>(b);
-            const int32_t cnt = static_cast<int32_t>(count[len]);
-            if (code - cnt < first) {
-                *out = symbol[index + (code - first)];
-                return true;
-            }
-            index += cnt;
-            first = (first + cnt) << 1;
-            code <<= 1;
-        }
-        return false;
-    }
-};
-
-inline bool deflate_inflate_codes(DeflateBitReader& br, const DeflateHuffTable& litlen,
-                                  const DeflateHuffTable& dist, uint8_t* dst,
-                                  size_t dst_cap, size_t* dst_pos) {
-    static constexpr uint16_t kLenBase[29] = {
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
-    };
-    static constexpr uint8_t kLenExtra[29] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
-    };
-    static constexpr uint16_t kDistBase[30] = {
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
-    };
-    static constexpr uint8_t kDistExtra[30] = {
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
-    };
-
-    for (;;) {
-        uint16_t sym = 0u;
-        if (!litlen.decode(br, &sym)) return false;
-        if (sym < 256u) {
-            if (*dst_pos >= dst_cap) return false;
-            dst[(*dst_pos)++] = static_cast<uint8_t>(sym);
-        } else if (sym == 256u) {
-            return true;
-        } else if (sym <= 285u) {
-            const uint32_t li = sym - 257u;
-            uint32_t extra = 0u;
-            if (!br.read_bits(kLenExtra[li], &extra)) return false;
-            const size_t length = static_cast<size_t>(kLenBase[li]) + extra;
-
-            uint16_t dsym = 0u;
-            if (!dist.decode(br, &dsym) || dsym >= 30u) return false;
-            uint32_t dextra = 0u;
-            if (!br.read_bits(kDistExtra[dsym], &dextra)) return false;
-            const size_t distance = static_cast<size_t>(kDistBase[dsym]) + dextra;
-
-            if (distance == 0u || distance > *dst_pos || length > dst_cap - *dst_pos) return false;
-            for (size_t i = 0u; i < length; ++i) {
-                dst[*dst_pos] = dst[*dst_pos - distance];
-                ++(*dst_pos);
-            }
-        } else {
-            return false;
-        }
-    }
-}
+// The decoder is rivr's
+using DeflateBitReader = flate::BitReader<>;
+using DeflateHuffTable = flate::Codes;
 
 inline uint32_t adler32(const uint8_t* data, size_t len) {
     uint32_t s1 = 1u;
@@ -226,92 +55,6 @@ inline uint32_t adler32(const uint8_t* data, size_t len) {
         if (s2 >= 65521u) s2 -= 65521u;
     }
     return (s2 << 16) | s1;
-}
-
-inline bool inflate_raw_stream(DeflateBitReader& br, uint8_t* dst, size_t dst_cap, size_t* dst_pos) {
-    uint32_t bfinal = 0u;
-    do {
-        uint32_t btype = 0u;
-        if (!br.read_bits(1u, &bfinal) || !br.read_bits(2u, &btype)) return false;
-        if (btype == 0u) {
-            br.align_byte();
-            if (br.pos + 4u > br.len) return false;
-            const uint16_t blen = abi::rd_le16(br.src + br.pos);
-            const uint16_t nlen = abi::rd_le16(br.src + br.pos + 2u);
-            br.pos += 4u;
-            if (static_cast<uint16_t>(blen ^ 0xFFFFu) != nlen) return false;
-            if (blen > br.len - br.pos || blen > dst_cap - *dst_pos) return false;
-            for (size_t i = 0u; i < blen; ++i) dst[(*dst_pos)++] = br.src[br.pos++];
-        } else if (btype == 1u) {
-            uint8_t ll_lens[288];
-            uint8_t d_lens[30];
-            for (uint32_t i = 0u; i <= 143u; ++i) ll_lens[i] = 8u;
-            for (uint32_t i = 144u; i <= 255u; ++i) ll_lens[i] = 9u;
-            for (uint32_t i = 256u; i <= 279u; ++i) ll_lens[i] = 7u;
-            for (uint32_t i = 280u; i <= 287u; ++i) ll_lens[i] = 8u;
-            for (uint32_t i = 0u; i < 30u; ++i) d_lens[i] = 5u;
-            DeflateHuffTable litlen{}, dist{};
-            if (!litlen.build(ll_lens, 288u) || !dist.build(d_lens, 30u)) return false;
-            if (!deflate_inflate_codes(br, litlen, dist, dst, dst_cap, dst_pos)) return false;
-        } else if (btype == 2u) {
-            uint32_t hlit = 0u, hdist = 0u, hclen = 0u;
-            if (!br.read_bits(5u, &hlit) || !br.read_bits(5u, &hdist) || !br.read_bits(4u, &hclen)) {
-                return false;
-            }
-            hlit += 257u;
-            hdist += 1u;
-            hclen += 4u;
-            if (hlit > 286u || hdist > 30u) return false;
-
-            static constexpr uint8_t kOrder[19] = {
-                16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
-            };
-            uint8_t cl_lens[19]{};
-            for (uint32_t i = 0u; i < hclen; ++i) {
-                uint32_t v = 0u;
-                if (!br.read_bits(3u, &v)) return false;
-                cl_lens[kOrder[i]] = static_cast<uint8_t>(v);
-            }
-            DeflateHuffTable cl_tbl{};
-            if (!cl_tbl.build(cl_lens, 19u)) return false;
-
-            uint8_t lens[286u + 30u]{};
-            const uint32_t total = hlit + hdist;
-            uint32_t idx = 0u;
-            while (idx < total) {
-                uint16_t sym = 0u;
-                if (!cl_tbl.decode(br, &sym)) return false;
-                if (sym < 16u) {
-                    lens[idx++] = static_cast<uint8_t>(sym);
-                } else {
-                    uint8_t val = 0u;
-                    uint32_t rep = 0u;
-                    if (sym == 16u) {
-                        if (idx == 0u) return false;
-                        val = lens[idx - 1u];
-                        if (!br.read_bits(2u, &rep)) return false;
-                        rep += 3u;
-                    } else if (sym == 17u) {
-                        if (!br.read_bits(3u, &rep)) return false;
-                        rep += 3u;
-                    } else if (sym == 18u) {
-                        if (!br.read_bits(7u, &rep)) return false;
-                        rep += 11u;
-                    } else {
-                        return false;
-                    }
-                    if (idx + rep > total) return false;
-                    for (uint32_t r = 0u; r < rep; ++r) lens[idx++] = val;
-                }
-            }
-            DeflateHuffTable litlen{}, dist{};
-            if (!litlen.build(lens, hlit) || !dist.build(lens + hlit, hdist)) return false;
-            if (!deflate_inflate_codes(br, litlen, dist, dst, dst_cap, dst_pos)) return false;
-        } else {
-            return false;
-        }
-    } while (bfinal == 0u);
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,9 +837,9 @@ inline bool inflate_raw(const uint8_t* src, size_t src_len,
                         uint8_t* dst, size_t dst_cap, size_t* out_len) {
     if (!src || (!dst && dst_cap > 0u)) return false;
     detail::DeflateBitReader br{src, src_len, 0u, 0u, 0u};
-    size_t dst_pos = 0u;
-    if (!detail::inflate_raw_stream(br, dst, dst_cap, &dst_pos)) return false;
-    if (out_len) *out_len = dst_pos;
+    flate::Buffer out{dst, dst_cap};
+    if (!flate::inflate(br, out)) return false;
+    if (out_len) *out_len = out.size;
     return true;
 }
 
@@ -1111,15 +854,15 @@ inline bool inflate_zlib(const uint8_t* src, size_t src_len,
     if ((flg & 0x20u) != 0u) return false; // preset dictionary unsupported
 
     detail::DeflateBitReader br{src + 2u, src_len - 2u, 0u, 0u, 0u};
-    size_t dst_pos = 0u;
-    if (!detail::inflate_raw_stream(br, dst, dst_cap, &dst_pos)) return false;
+    flate::Buffer out{dst, dst_cap};
+    if (!flate::inflate(br, out)) return false;
 
     br.align_byte();
     if (br.pos + 4u > br.len) return false;
     const uint32_t expected = abi::rd_be32(br.src + br.pos);
-    if (detail::adler32(dst, dst_pos) != expected) return false;
+    if (detail::adler32(dst, out.size) != expected) return false;
 
-    if (out_len) *out_len = dst_pos;
+    if (out_len) *out_len = out.size;
     return true;
 }
 
