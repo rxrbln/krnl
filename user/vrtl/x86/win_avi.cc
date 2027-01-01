@@ -285,6 +285,12 @@ uint32_t WinAvi::codec(Win& w, uint16_t ordinal, uint32_t args) {
     if (size && !(flags & 0x50000000u)) {
         const auto* packet = w.gptr(input, size);
         if (!input || !packet) return kBadParam;
+        // Preroll only needs reference pictures. B and non-reference inter
+        // pictures are display-only and cannot contribute to a later frame.
+        if ((flags & 0xa0000000u) && size >= 3) {
+            const auto type = (packet[2] >> 2) & 7;
+            if (type == 3 || type == 4) return 0;
+        }
         // Recover at the next intra picture if an interframe was corrupt.
         // While waiting, leave the previous DIB intact.
         if (!c.decoder->decode(packet, size, c.pixels.data())) {

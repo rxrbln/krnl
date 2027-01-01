@@ -251,7 +251,10 @@ inline int32_t scale_mv(int32_t mv, uint32_t shift) {
 }
 
 inline uint32_t decode_tile_size(LsbBitReader& br) {
-    uint32_t len = br.bit() ? br.read(8) : br.read(24);
+    // The short length 0xff introduces a 24-bit byte count.
+    const bool short_form = br.bit();
+    uint32_t len = short_form ? br.read(8) : br.read(24);
+    if (short_form && len == 0xffu) len = br.read(24);
     br.align_byte();
     return len;
 }
