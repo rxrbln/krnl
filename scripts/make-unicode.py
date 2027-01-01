@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """make-unicode.py DIR            writes the files
 make-unicode.py --check [DIR]  fails if a file was changed by hand, or with DIR if it is not what DIR gives
+make-unicode.py --copy         writes lib/unicode/copy.h only, after a change of another header there
 make-unicode.py --rivr DIR     prints rivr/lib/std/uwidth.rv, the columns of characters
 
 DIR holds ppucd.txt, emoji-sequences.txt, emoji-zwj-sequences.txt and norm2/uts46.txt."""
@@ -474,6 +475,8 @@ HEADER = """// {title} (Unicode {version})
 // Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: {digest}
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
+#include "../copy.h"
+
 #ifndef LIB_UNICODE_DATA_{guard}_H
 #define LIB_UNICODE_DATA_{guard}_H
 
@@ -506,6 +509,25 @@ def digest(text):
 
 def header(name, title, version):
     return HEADER.replace("{title}", title).replace("{version}", version).replace("{guard}", name[:-2].upper())
+
+
+COPY = """// Two copies of this library in one source file have to be the same one. Each header includes this before its guard
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// Made by scripts/make-unicode.py --copy: the number is the SHA-256 of all other headers, its first 64 bits
+
+#if defined(LIB_UNICODE_COPY) && LIB_UNICODE_COPY != {number}
+#error "two versions of lib/unicode"
+#endif
+#define LIB_UNICODE_COPY {number}
+"""
+
+
+def copy_header():
+    lib = OUT.parent
+    names = sorted(p.relative_to(lib).as_posix() for p in lib.rglob("*.h") if p != lib / "copy.h")
+    sums = "".join(f"{hashlib.sha256((lib / n).read_bytes()).hexdigest()} {n}\n" for n in names)
+    return COPY.replace("{number}", "0x" + hashlib.sha256(sums.encode()).hexdigest()[:16] + "u")
 
 
 def files(directory):
@@ -557,6 +579,9 @@ pub const []u32 UTF8_WIDE = [
 def main(args):
     if args[:1] == ["--rivr"] and len(args) == 2:
         return print(rivr_columns(Path(args[1])))
+    copy = OUT.parent / "copy.h"
+    if args == ["--copy"]:
+        return copy.write_text(copy_header(), encoding="utf-8")
     check = args[:1] == ["--check"]
     args = args[check:]
     if len(args) != 1 and not (check and not args):
@@ -578,6 +603,10 @@ def main(args):
             elif not path.exists() or path.read_text(encoding="utf-8") != text:
                 bad.append(f"{path}: not what {args[0]} gives")
         bad += [f"{p}: not made by the script" for p in OUT.glob("*.h") if p.name not in made]
+    if not check:
+        copy.write_text(copy_header(), encoding="utf-8")
+    elif not copy.exists() or copy.read_text(encoding="utf-8") != copy_header():
+        bad.append(f"{copy}: older than the other headers, run scripts/make-unicode.py --copy")
     if bad:
         sys.exit("\n".join(bad))
     print("Unicode data:", "as made" if check else "written")

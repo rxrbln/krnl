@@ -1,8 +1,10 @@
 // Directions, mirrored characters and how letters join (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: d2159144223f31e07461601ef76d010a6643e8793d7184b18cd75e4ace810ee3
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 07c9f415291c540a29a7ee1f3af3267a70edd1a7c96c69e7142d2dd8434b589b
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
+
+#include "../copy.h"
 
 #ifndef LIB_UNICODE_DATA_BIDI_H
 #define LIB_UNICODE_DATA_BIDI_H

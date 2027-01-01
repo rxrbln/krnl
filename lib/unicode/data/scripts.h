@@ -1,8 +1,10 @@
 // Scripts and script extensions (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 92c8b9b341b8020f37d76887cb5ca1903b6e3023e4145789567e49b0f7dfac32
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: a185e4ab94af8c759d72d7dc6ba7bbdc26c4a8711f7ae6b0e23b4677ab931cc2
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
+
+#include "../copy.h"
 
 #ifndef LIB_UNICODE_DATA_SCRIPTS_H
 #define LIB_UNICODE_DATA_SCRIPTS_H

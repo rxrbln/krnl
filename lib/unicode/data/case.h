@@ -1,8 +1,10 @@
 // Capital and small letters (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 18f8dbb7af378e75c253e7a38348e922fa8c9c8b29924802bb0f28c4b9be09eb
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 2aa81b9456d02fe1b4bc80e4666642e9a565b0259af18c612ed48c100239dfa6
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
+
+#include "../copy.h"
 
 #ifndef LIB_UNICODE_DATA_CASE_H
 #define LIB_UNICODE_DATA_CASE_H

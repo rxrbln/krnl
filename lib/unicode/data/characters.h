@@ -1,8 +1,10 @@
 // General category and binary properties (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 2c06471adc6015aee5da1a058d7c5ecf020606f7e0560bbd7f2073cebfc424b1
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 42a8e59572e13d0deeb4090dc6744a5dc968337b5068995f437d7bc9090f121a
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
+
+#include "../copy.h"
 
 #ifndef LIB_UNICODE_DATA_CHARACTERS_H
 #define LIB_UNICODE_DATA_CHARACTERS_H

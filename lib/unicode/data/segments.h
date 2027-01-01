@@ -1,8 +1,10 @@
 // Where words, sentences and lines end (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 6f0a0f8713205d85ee99d87bfec7e4c239a53eed72fd5493dfc27edbb8934954
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 6a09b3fb606b216ea26df47cfb00539d7f0f74f22f7c690f48f9c92ca9e7db30
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
+
+#include "../copy.h"
 
 #ifndef LIB_UNICODE_DATA_SEGMENTS_H
 #define LIB_UNICODE_DATA_SEGMENTS_H
