@@ -55,12 +55,13 @@ int main() {
     CHECK(cached_io(*first, false, 16u * 512u, bytes, 512u) && bytes[0] == 1);
     CHECK(cached_io(*first, true, 24u * 512u, bytes, 512u) && g_cache.stats().dirty_slots == 1);
     poll_slots();
-    CHECK(find_disk(0) == first && fake::served == 3);
+    // The empty slot's endpoint is served and unserved during media changes.
+    CHECK(find_disk(0) == first && fake::served == 4);
     // Change directly between samples, leaving both clean and dirty cache entries.
     card = 2;
     poll_slots();
     CHECK(!find_disk(0) && !g_opens.in_use(0) && !g_cache.stats().dirty_slots);
-    CHECK(!released && !writes && fake::unserved == 3);
+    CHECK(!released && !writes && fake::unserved == 4);
     poll_slots();
     Disk* second = find_disk(0);
     CHECK(second && second->parts.size() == 1 && second->parts[0].start == 16 && dev.sectors == 2048);
@@ -70,10 +71,10 @@ int main() {
     card = 0;
     poll_slots();
     poll_slots();
-    CHECK(!find_disk(0) && fake::unserved == 6 && reserved(0));
+    CHECK(!find_disk(0) && fake::unserved == 8 && reserved(0));
     card = 1;
     poll_slots();
-    CHECK(find_disk(0) && fake::served == 9 && !released);
+    CHECK(find_disk(0) && fake::served == 12 && !released);
     card = 0;
     poll_slots();
     return fake::result("blk-media");
