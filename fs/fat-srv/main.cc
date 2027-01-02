@@ -15,6 +15,7 @@
 #include "abi/endian.h"
 #include "fs/fat.h"
 #include "exfat_write.h"
+#include "read_run.h"
 
 namespace {
 
@@ -113,7 +114,7 @@ struct Fat32Fs : Geometry {
     bool write_lost; // a sector could not be written when its slot was needed; the next fsync says so
     bool metadata_failed = false; // an uncertain legacy FAT update makes later writes and fsync fail
 
-    // Whole sectors of file data can bypass both sector caches. The extra
+    // Whole sectors of file data share a bulk transfer window. The extra
     // SHM window never aliases the metadata slots above.
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)
     static constexpr uint32_t kBulk = 262144;
@@ -137,7 +138,36 @@ struct Fat32Fs : Geometry {
 
     uint32_t slot_at(size_t slot) const { return static_cast<uint32_t>(reinterpret_cast<const char*>(cache.slot_data(static_cast<uint32_t>(slot))) - shm_buf); }
 
+    // Never read past a cached sector: it may hold a newer partial write.
+    // Fill the cache from each run so repeated reads still stay local.
+    bool read_sectors(uint32_t sec, char* dst, uint32_t len) {
+        const char* buf = shm_buf + bulk_at;
+        while (len) {
+            const uint32_t slot = cache.lookup(sec);
+            uint32_t n = 512;
+            if (slot != usr::kCacheNil) {
+                __builtin_memcpy(dst, cache.slot_data(slot), n);
+            } else {
+                while (n < len && n < kBulk && cache.peek(sec + n / 512) == usr::kCacheNil) n += 512;
+                if (!sec_io(false, sec, bulk_at, n)) return false;
+                __builtin_memcpy(dst, buf, n);
+                if (n / 512 < cache.slot_count()) {
+                    for (uint32_t i = 0; i < n; i += 512) {
+                        const uint32_t at = cache_pick(sec + i / 512, nullptr);
+                        if (at == usr::kCacheNil) break;
+                        __builtin_memcpy(cache.slot_data(at), buf + i, 512);
+                    }
+                }
+            }
+            dst += n;
+            sec += n / 512;
+            len -= n;
+        }
+        return true;
+    }
+
     bool transfer(bool write, uint32_t sec, char* dst, const char* src, uint32_t len) {
+        if (!write) return read_sectors(sec, dst, len);
         for (uint32_t i = 0; i < len / 512; ++i) {
             const uint32_t slot = cache.peek(sec + i);
             if (slot == usr::kCacheNil) continue;
@@ -147,15 +177,9 @@ struct Fat32Fs : Geometry {
         char* buf = shm_buf + bulk_at;
         while (len) {
             const uint32_t n = len < kBulk ? len : kBulk;
-            if (write) {
-                if (src) __builtin_memcpy(buf, src, n);
-                else __builtin_memset(buf, 0, n);
-            }
-            if (!sec_io(write, sec, bulk_at, n)) return false;
-            if (dst) {
-                __builtin_memcpy(dst, buf, n);
-                dst += n;
-            }
+            if (src) __builtin_memcpy(buf, src, n);
+            else __builtin_memset(buf, 0, n);
+            if (!sec_io(true, sec, bulk_at, n)) return false;
             if (src) src += n;
             sec += n / 512;
             len -= n;
@@ -1234,15 +1258,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                         while (copied < to_read && cur_clus >= 2u && cur_clus < fs.max_clus) {
                             const uint32_t sec_idx = in_clus / 512u;
                             const uint32_t sec_off = in_clus % 512u;
-                            size_t chunk = 512u - sec_off;
-                            if (chunk > to_read - copied) chunk = to_read - copied;
-                            const uint8_t* sp = fs.sec_get(fs.clus_to_sec(cur_clus) + sec_idx);
-                            if (!sp) { io_err = true; break; }
-                            if (dst) {
-                                __builtin_memcpy(dst + msg.shm_offset + copied, sp + sec_off, chunk);
+                            const uint32_t sec = fs.clus_to_sec(cur_clus) + sec_idx;
+                            const uint32_t left = static_cast<uint32_t>(to_read - copied);
+                            char* out = dst + msg.shm_offset + copied;
+                            uint32_t chunk;
+                            if (!sec_off && left >= 1024u) {
+                                const uint32_t first = cur_clus;
+                                const uint32_t limit = left < Fat32Fs::kBulk ? left & ~511u : Fat32Fs::kBulk;
+                                chunk = read_run(cur_clus, in_clus, fs.clus_size, limit, [&](uint32_t c) {
+                                    return c + 1 < fs.max_clus ? fs.fat_get(c) : kEoc;
+                                });
+                                if (!fs.transfer(false, sec, out, nullptr, chunk)) { io_err = true; break; }
+                                clus_idx += cur_clus - first;
+                                in_clus = in_clus + chunk - (cur_clus - first) * fs.clus_size;
+                            } else {
+                                chunk = 512u - sec_off;
+                                if (chunk > left) chunk = left;
+                                const uint8_t* sp = fs.sec_get(sec);
+                                if (!sp) { io_err = true; break; }
+                                __builtin_memcpy(out, sp + sec_off, chunk);
+                                in_clus += chunk;
                             }
                             copied += chunk;
-                            in_clus += static_cast<uint32_t>(chunk);
                             if (in_clus >= fs.clus_size) {
                                 in_clus = 0;
                                 cur_clus = fs.fat_get(cur_clus);
