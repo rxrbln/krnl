@@ -1,5 +1,5 @@
 # Top-level multi-architecture build system and QEMU test harness for krnl
-# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 
 ARCH ?= riscv64

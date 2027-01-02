@@ -1,4 +1,5 @@
 // Consecutive data clusters in a FAT or exFAT chain
+// Copyright (C) 2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once

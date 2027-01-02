@@ -1,5 +1,5 @@
 // exFAT volumes on the FAT service's 512-byte sector cache
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
