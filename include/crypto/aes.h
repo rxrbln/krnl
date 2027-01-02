@@ -94,13 +94,13 @@ template <bool Decrypt> uint32_t mix_columns(const uint8_t* b) {
     return t[b[0]] ^ rotl(t[b[1]], 8) ^ rotl(t[b[2]], 16) ^ rotl(t[b[3]], 24);
 }
 
-// `len` is 16 or 32.
+// `len` is 16, 24 or 32.
 inline void expand(Keys& keys, const uint8_t* key, size_t len) {
     uint8_t *k = keys.k[0], rcon = 1, t[4];
     keys.rounds = static_cast<uint32_t>(len / 4 + 6);
     __builtin_memcpy(k, key, len);
     for (size_t i = len; i < kAesBlock * (keys.rounds + 1); i += 4) {
-        const bool first = i % len == 0, sub = first || i % len == 16;
+        const bool first = i % len == 0, sub = first || (len > 24 && i % len == 16);
         for (size_t j = 0; j < 4; ++j) t[j] = k[i - 4 + (first ? (j + 1) % 4 : j)];
         for (size_t j = 0; j < 4 && sub; ++j) t[j] = kSbox[t[j]];
         if (first) t[0] ^= rcon, rcon = xtime(rcon);
@@ -282,7 +282,7 @@ private:
     [[maybe_unused]] bool hardware_;
 };
 
-// Keys of 16 or 32 bytes
+// Keys of 16, 24 or 32 bytes
 class Aes : public AesCipher<false> {
 public:
     Aes(const uint8_t* key, size_t len, bool hardware = aes::cpu().encrypt) : AesCipher(key, len, hardware) {}

@@ -288,6 +288,15 @@ void test_cbc(bool cpu) {
     }
 }
 
+void test_aes192(bool cpu) {
+    const Hex key("000102030405060708090a0b0c0d0e0f1011121314151617"), plain("00112233445566778899aabbccddeeff"); // FIPS 197 C.2
+    uint8_t out[16];
+    crypto::Aes(key.b, 24, cpu).encrypt(plain.b, out);
+    CHECK(Hex("dda97ca4864cdfe06eaf70a0ec0d7191").is(out));
+    crypto::AesDecrypt(key.b, 24, cpu).decrypt(out, out);
+    CHECK(plain.is(out));
+}
+
 // Nonces that are not 12 bytes long, and short tags (answers of Chromium's Web Crypto)
 void test_gcm(bool cpu) {
     uint8_t count[128], out[36], back[20];
@@ -350,9 +359,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     test_aes(false);
     test_xts(false);
     test_cbc(false);
+    test_aes192(false);
     test_gcm(false);
     test_hkdf();
-    if (crypto::aes::cpu().encrypt) test_aes(true), test_xts(true), test_cbc(true), test_gcm(true);
+    if (crypto::aes::cpu().encrypt) test_aes(true), test_xts(true), test_cbc(true), test_aes192(true), test_gcm(true);
     else printf("test-crypto: no AES instructions, only the software cipher is tested\n");
     test_key_wrap();
     test_rc4();
