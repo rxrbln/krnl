@@ -30,20 +30,29 @@ public:
     // The entry of a page, in the format of the HAL; 0 = not mapped.
     uint64_t get(size_t idx, ToVirt to_virt) const {
         if (!root_ || idx >= kMaxPages) return 0;
-        const uint64_t leaf = table(root_, to_virt)[idx / kFan];
-        return leaf ? table(static_cast<PhysAddr>(leaf), to_virt)[idx % kFan] : 0;
+        const uint64_t leaf = __atomic_load_n(&table(root_, to_virt)[idx / kFan], __ATOMIC_ACQUIRE);
+        return leaf ? __atomic_load_n(&table(static_cast<PhysAddr>(leaf), to_virt)[idx % kFan], __ATOMIC_ACQUIRE) : 0;
     }
 
     // Returns false when there is no memory for the table.
     bool set(size_t idx, uint64_t entry, const KernelCallbacks* cb, ToVirt to_virt) {
         if (!root_ || idx >= kMaxPages) return false;
-        uint64_t& leaf = table(root_, to_virt)[idx / kFan];
+        uint64_t* const slot = &table(root_, to_virt)[idx / kFan];
+        uint64_t leaf = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
         if (!leaf) {
             if (!entry) return true;
-            leaf = page(cb, to_virt);
-            if (!leaf) return false;
+            const PhysAddr pa = page(cb, to_virt);
+            if (!pa) return false;
+            uint64_t expected = 0;
+            if (!__atomic_compare_exchange_n(slot, &expected, static_cast<uint64_t>(pa), false,
+                                             __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                cb->free_pt_page(pa);
+                leaf = expected;
+            } else {
+                leaf = static_cast<uint64_t>(pa);
+            }
         }
-        table(static_cast<PhysAddr>(leaf), to_virt)[idx % kFan] = entry;
+        __atomic_store_n(&table(static_cast<PhysAddr>(leaf), to_virt)[idx % kFan], entry, __ATOMIC_RELEASE);
         return true;
     }
 
@@ -51,9 +60,10 @@ public:
     template <typename Fn>
     void for_each(ToVirt to_virt, Fn fn) const {
         for (size_t i = 0; root_ && i < kFan; ++i) {
-            const uint64_t leaf = table(root_, to_virt)[i];
+            const uint64_t leaf = __atomic_load_n(&table(root_, to_virt)[i], __ATOMIC_ACQUIRE);
             for (size_t j = 0; leaf && j < kFan; ++j)
-                if (const uint64_t e = table(static_cast<PhysAddr>(leaf), to_virt)[j]) fn(i * kFan + j, e);
+                if (const uint64_t e = __atomic_load_n(&table(static_cast<PhysAddr>(leaf), to_virt)[j], __ATOMIC_ACQUIRE))
+                    fn(i * kFan + j, e);
         }
     }
 

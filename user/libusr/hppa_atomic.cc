@@ -10,85 +10,140 @@
 namespace {
 
 #ifdef KRNL_KERNEL
-// The kernel runs on one CPU and is not interrupted
+// SMP-safe kernel atomics using a cache-line-aligned table of PA-RISC ldcw spinlocks.
+// Unlocked = 1, locked = 0. Interrupts are masked while holding a slot lock.
+struct alignas(64) KernelAtomicLock {
+    uint32_t word = 1;
+};
+constexpr size_t kAtomicLockSlots = 64;
+KernelAtomicLock g_atomic_locks[kAtomicLockSlots];
+
+inline KernelAtomicLock& atomic_lock_for(const volatile void* p) {
+    const uintptr_t h = reinterpret_cast<uintptr_t>(p) >> 3;
+    return g_atomic_locks[(h ^ (h >> 6)) & (kAtomicLockSlots - 1)];
+}
+
+inline uint32_t atomic_lock_acquire(KernelAtomicLock& lock) {
+    uint32_t old_psw = 0;
+    asm volatile("rsm 1, %0" : "=r"(old_psw) :: "memory");
+    volatile uint32_t* const wp = &lock.word;
+    for (;;) {
+        uint32_t v = 0;
+#ifdef __LP64__
+        asm volatile("ldcw,co 0(%1), %0" : "=r"(v) : "r"(wp) : "memory");
+#else
+        asm volatile("ldcw 0(%1), %0" : "=r"(v) : "r"(wp) : "memory");
+#endif
+        if (v != 0) break;
+        while (*wp == 0) asm volatile("" ::: "memory");
+    }
+    asm volatile("sync" ::: "memory");
+    return old_psw;
+}
+
+inline void atomic_lock_release(KernelAtomicLock& lock, uint32_t old_psw) {
+    asm volatile("sync" ::: "memory");
+    *static_cast<volatile uint32_t*>(&lock.word) = 1;
+    asm volatile("sync" ::: "memory");
+    if (old_psw & 1u) asm volatile("ssm 1, %%r0" ::: "memory");
+}
+
 template <typename T>
 inline T cas(volatile T* p, T is, T now) {
+    KernelAtomicLock& lock = atomic_lock_for(p);
+    const uint32_t psw = atomic_lock_acquire(lock);
     const T seen = *p;
     if (seen == is) *p = now;
-    asm volatile("" ::: "memory");
+    atomic_lock_release(lock, psw);
     return seen;
 }
 inline uint32_t word_cas(volatile uint32_t* p, uint32_t is, uint32_t now) { return cas(p, is, now); }
 inline uint64_t double_cas(volatile uint64_t* p, uint64_t is, uint64_t now) { return cas(p, is, now); }
-inline uint64_t load_double(const volatile void* p) { return *static_cast<const volatile uint64_t*>(p); }
-inline void store_double(volatile void* p, uint64_t v) { *static_cast<volatile uint64_t*>(p) = v; }
-#else
-// Instructions that the kernel starts again when it interrupts them before the last one, the store (abi/hppa.h)
 #ifdef __LP64__
-#define RESTARTED(bytes, code)                                                                                       \
-    "ldil L%%%[mark],%%r29\n\tb,l 1f,%%r31\n\tldo " #bytes "(%%r29),%%r29\n1:\t" code "\n2:\tcopy %%r0,%%r29"
-inline uint32_t word_cas(volatile uint32_t* p, uint32_t is, uint32_t now) {
-    uint32_t seen;
-    asm volatile(RESTARTED(12, "ldw 0(%[p]),%[seen]\n\tcmpb,<>,n %[seen],%[is],2f\n\tstw %[now],0(%[p])")
-                 : [seen] "=&r"(seen)
-                 : [p] "r"(p), [is] "r"(is), [now] "r"(now), [mark] "i"(KRNL_HPPA_RESTART)
-                 : "r29", "r31", "memory");
-    return seen;
-}
 inline uint64_t load_double(const volatile void* p) {
     const uint64_t v = *static_cast<const volatile uint64_t*>(p);
-    asm volatile("" ::: "memory");
+    asm volatile("sync" ::: "memory");
     return v;
 }
 inline void store_double(volatile void* p, uint64_t v) {
-    asm volatile("" ::: "memory");
+    asm volatile("sync" ::: "memory");
     *static_cast<volatile uint64_t*>(p) = v;
-    asm volatile("" ::: "memory");
-}
-inline uint64_t double_cas(volatile uint64_t* p, uint64_t is, uint64_t now) {
-    uint64_t seen;
-    asm volatile(RESTARTED(12, "ldd 0(%[p]),%[seen]\n\tcmpb,*<>,n %[seen],%[is],2f\n\tstd %[now],0(%[p])")
-                 : [seen] "=&r"(seen)
-                 : [p] "r"(p), [is] "r"(is), [now] "r"(now), [mark] "i"(KRNL_HPPA_RESTART)
-                 : "r29", "r31", "memory");
-    return seen;
+    asm volatile("sync" ::: "memory");
 }
 #else
-#define RESTARTED(bytes, code)                                                                                       \
-    "ldil L%%%[mark],%%r29\n\tbl 1f,%%r31\n\tldo " #bytes "(%%r29),%%r29\n1:\t" code "\n2:\tcopy %%r0,%%r29"
-inline uint32_t word_cas(volatile uint32_t* p, uint32_t is, uint32_t now) {
-    uint32_t seen;
-    asm volatile(RESTARTED(12, "ldw 0(%[p]),%[seen]\n\tcomb,<>,n %[seen],%[is],2f\n\tstw %[now],0(%[p])")
-                 : [seen] "=&r"(seen)
-                 : [p] "r"(p), [is] "r"(is), [now] "r"(now), [mark] "i"(KRNL_HPPA_RESTART)
-                 : "r29", "r31", "memory");
-    return seen;
+// 32-bit kernel runs with -mdisable-fpregs, so 64-bit loads/stores serialize via the same ldcw lock.
+inline uint64_t load_double(const volatile void* p) {
+    KernelAtomicLock& lock = atomic_lock_for(p);
+    const uint32_t psw = atomic_lock_acquire(lock);
+    const uint64_t v = *static_cast<const volatile uint64_t*>(p);
+    atomic_lock_release(lock, psw);
+    return v;
 }
-
-// A floating-point register loads and stores two words in one instruction
+inline void store_double(volatile void* p, uint64_t v) {
+    KernelAtomicLock& lock = atomic_lock_for(p);
+    const uint32_t psw = atomic_lock_acquire(lock);
+    *static_cast<volatile uint64_t*>(p) = v;
+    atomic_lock_release(lock, psw);
+}
+#endif
+#else
+// SMP-safe userland CAS via fast kernel break traps (hashed by physical address, safe across CPUs & MAP_SHARED):
+//   break 9, 0  (32-bit CAS): r26=ptr, r25=expected, r24=desired -> r28=seen
+//   break 10, 0 (64-bit CAS):
+//     64-bit: r26=ptr, r25=expected, r24=desired -> r28=seen
+//     32-bit: r26=ptr, r25=exp_hi, r24=exp_lo, r23=des_hi, r22=des_lo -> r28=seen_hi, r29=seen_lo
+inline uint32_t word_cas(volatile uint32_t* p, uint32_t is, uint32_t now) {
+    register volatile uint32_t* r26 asm("r26") = p;
+    register uint32_t r25 asm("r25") = is;
+    register uint32_t r24 asm("r24") = now;
+    register uint32_t r28 asm("r28");
+    asm volatile("break 9, 0" : "=r"(r28) : "r"(r26), "r"(r25), "r"(r24) : "memory");
+    return r28;
+}
+#ifdef __LP64__
+inline uint64_t load_double(const volatile void* p) {
+    const uint64_t v = *static_cast<const volatile uint64_t*>(p);
+    asm volatile("sync" ::: "memory");
+    return v;
+}
+inline void store_double(volatile void* p, uint64_t v) {
+    asm volatile("sync" ::: "memory");
+    *static_cast<volatile uint64_t*>(p) = v;
+    asm volatile("sync" ::: "memory");
+}
+inline uint64_t double_cas(volatile uint64_t* p, uint64_t is, uint64_t now) {
+    register volatile uint64_t* r26 asm("r26") = p;
+    register uint64_t r25 asm("r25") = is;
+    register uint64_t r24 asm("r24") = now;
+    register uint64_t r28 asm("r28");
+    asm volatile("break 10, 0" : "=r"(r28) : "r"(r26), "r"(r25), "r"(r24) : "memory");
+    return r28;
+}
+#else
+// A floating-point register loads and stores two words in one atomic instruction
 union Double {
     uint64_t bits;
     double f;
 };
 inline uint64_t load_double(const volatile void* p) {
     Double d;
-    asm volatile("fldds 0(%1),%0" : "=f"(d.f) : "r"(p) : "memory");
+    asm volatile("fldds 0(%1),%0\n\tsync" : "=f"(d.f) : "r"(p) : "memory");
     return d.bits;
 }
 inline void store_double(volatile void* p, uint64_t v) {
     const Double d{v};
-    asm volatile("fstds %0,0(%1)" : : "f"(d.f), "r"(p) : "memory");
+    asm volatile("sync\n\tfstds %0,0(%1)\n\tsync" : : "f"(d.f), "r"(p) : "memory");
 }
 inline uint64_t double_cas(volatile uint64_t* p, uint64_t is, uint64_t now) {
-    uint32_t hi, lo;
-    const Double d{now};
-    asm volatile(RESTARTED(20, "ldw 0(%[p]),%[hi]\n\tldw 4(%[p]),%[lo]\n\tcomb,<>,n %[hi],%[ihi],2f\n\t"
-                               "comb,<>,n %[lo],%[ilo],2f\n\tfstds %[now],0(%[p])")
-                 : [hi] "=&r"(hi), [lo] "=&r"(lo)
-                 : [p] "r"(p), [ihi] "r"(static_cast<uint32_t>(is >> 32)), [ilo] "r"(static_cast<uint32_t>(is)), [now] "f"(d.f),
-                   [mark] "i"(KRNL_HPPA_RESTART)
-                 : "r29", "r31", "memory");
-    return static_cast<uint64_t>(hi) << 32 | lo;
+    register volatile uint64_t* r26 asm("r26") = p;
+    register uint32_t r25 asm("r25") = static_cast<uint32_t>(is >> 32);
+    register uint32_t r24 asm("r24") = static_cast<uint32_t>(is);
+    register uint32_t r23 asm("r23") = static_cast<uint32_t>(now >> 32);
+    register uint32_t r22 asm("r22") = static_cast<uint32_t>(now);
+    register uint32_t r28 asm("r28");
+    register uint32_t r29 asm("r29");
+    asm volatile("break 10, 0" : "=r"(r28), "=r"(r29) : "r"(r26), "r"(r25), "r"(r24), "r"(r23), "r"(r22) : "memory");
+    return (static_cast<uint64_t>(r28) << 32) | r29;
 }
 #endif
 #endif
@@ -129,23 +184,28 @@ ATOMICS(2, uint16_t)
 ATOMICS(4, uint32_t)
 ATOMICS(8, uint64_t)
 
-// One CPU: the compiler's order is enough
+// SMP-safe atomic loads and stores with PA-RISC sync barrier when ordered
 #define ATOMIC_ACCESS(size, type)                                                                                    \
-    extern "C" type __atomic_load_##size(const volatile void* p, int) {                                              \
+    extern "C" type __atomic_load_##size(const volatile void* p, int mo) {                                           \
         const type v = *static_cast<const volatile type*>(p);                                                        \
-        asm volatile("" ::: "memory");                                                                               \
+        if (mo != __ATOMIC_RELAXED) asm volatile("sync" ::: "memory");                                               \
         return v;                                                                                                    \
     }                                                                                                                \
-    extern "C" void __atomic_store_##size(volatile void* p, type v, int) {                                           \
-        asm volatile("" ::: "memory");                                                                               \
+    extern "C" void __atomic_store_##size(volatile void* p, type v, int mo) {                                        \
+        if (mo != __ATOMIC_RELAXED) asm volatile("sync" ::: "memory");                                               \
         *static_cast<volatile type*>(p) = v;                                                                         \
-        asm volatile("" ::: "memory");                                                                               \
+        if (mo == __ATOMIC_SEQ_CST) asm volatile("sync" ::: "memory");                                               \
     }
 ATOMIC_ACCESS(1, uint8_t)
 ATOMIC_ACCESS(2, uint16_t)
 ATOMIC_ACCESS(4, uint32_t)
 
 extern "C" {
+
+#ifdef KRNL_KERNEL
+uint32_t hppa_kernel_cas32(volatile uint32_t* p, uint32_t is, uint32_t now) { return word_cas(p, is, now); }
+uint64_t hppa_kernel_cas64(volatile uint64_t* p, uint64_t is, uint64_t now) { return double_cas(p, is, now); }
+#endif
 
 uint64_t __atomic_load_8(const volatile void* p, int) { return load_double(p); }
 void __atomic_store_8(volatile void* p, uint64_t v, int) { store_double(p, v); }

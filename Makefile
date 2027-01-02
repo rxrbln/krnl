@@ -363,7 +363,7 @@ else ifeq ($(ARCH),hppa)
   USER_LD     := user/user_hppa.ld
   RIVR_TARGET := hppa-krnl
   QEMU        := qemu-system-hppa
-  QEMUFLAGS   := -machine B160L -nographic -m 256M \
+  QEMUFLAGS   := -machine B160L -smp 2 -nographic -m 256M \
                  -drive file=$(DISK_IMG),if=scsi,format=raw
 else ifeq ($(ARCH),hppa64)
   PLATFORM      ?= c3700
@@ -383,8 +383,9 @@ else ifeq ($(ARCH),hppa64)
   USER_AFLAGS     := -mlong-calls -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_PIE_AFLAGS := -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_LD       := user/user_hppa64.ld
+  RIVR_TARGET   := hppa64-krnl
   QEMU          := qemu-system-hppa
-  QEMUFLAGS     := -machine C3700 -nographic -m 256M \
+  QEMUFLAGS     := -machine C3700 -smp 2 -nographic -m 256M \
                    -drive file=$(DISK_IMG),if=scsi,format=raw
 else ifeq ($(ARCH),m68k)
   PLATFORM    ?= next
@@ -1441,7 +1442,7 @@ $(DISK_IMG): $(CODEC_DIR)/filters
 endif
 
 IMAGE_DIR := build/$(ARCH)/image
-EXT2_SIZE_MIB := $(if $(RIVR_TARGET),48,32)
+EXT2_SIZE_MIB := $(if $(filter hppa64,$(ARCH)),64,$(if $(RIVR_TARGET),48,32))
 ifneq ($(ARCH),sparc64)
 EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libsndsynth.so
 ifeq ($(TEST_IMAGE),1)
@@ -3566,7 +3567,7 @@ else ifeq ($(ARCH),ia64)
 else ifeq ($(ARCH),alpha)
   RIVR_JIT_BACKEND := alpha
   RIVR_JIT_DEFINE  := RIVR_BACKEND_ALPHA
-else ifeq ($(ARCH),hppa)
+else ifneq ($(filter hppa hppa64,$(ARCH)),)
   RIVR_JIT_BACKEND := hppa
   RIVR_JIT_DEFINE  := RIVR_BACKEND_HPPA
 else ifeq ($(ARCH),i860)

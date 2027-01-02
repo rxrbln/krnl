@@ -79,9 +79,9 @@ hppa_trap_common:
     b       2f
     copy    %r30, %r1
 1:
-    /* From user (PL != 0): switch to kernel trap stack (_trap_stack_base). */
-    ldil    L%_trap_stack_base, %r1
-    ldo     R%_trap_stack_base(%r1), %r1
+    /* From user (PL != 0): switch to this CPU's kernel trap stack (cr30->trap_stack_base). */
+    mfctl   %cr30, %r1
+    ldd     0(%r1), %r1
 2:
     /* Frame starts at %r1; advance %sp past 384-byte TrapFrame64 + 128-byte call frame. */
     ldo     512(%r1), %r30
@@ -263,6 +263,16 @@ hppa64_tlb_purge_page:
     mtsp    %r26, %sr1
     pitlb   %r0(%sr1, %r25)
     pdtlb   %r0(%sr1, %r25)
+    sync
+    bve,n   (%r2)
+
+/* void hppa64_tlb_flush_local() */
+    .align 4
+    .globl hppa64_tlb_flush_local
+    .type hppa64_tlb_flush_local, @function
+hppa64_tlb_flush_local:
+    pitlbe  %r0(%sr0, %r0)
+    pdtlbe  %r0(%sr0, %r0)
     sync
     bve,n   (%r2)
 

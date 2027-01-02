@@ -761,6 +761,14 @@ void __clear_cache(void* begin, void* end) {
     uintptr_t p = reinterpret_cast<uintptr_t>(begin) & ~uintptr_t{7};
     const uintptr_t e = reinterpret_cast<uintptr_t>(end);
     for (uintptr_t a = p; a < e; a += 8) __asm__ volatile("flush %0" : : "r"(a) : "memory");
+#elif defined(__hppa__)
+    const uintptr_t step = 32;
+    uintptr_t p = reinterpret_cast<uintptr_t>(begin) & ~(step - 1);
+    const uintptr_t e = reinterpret_cast<uintptr_t>(end);
+    for (uintptr_t a = p; a < e; a += step) __asm__ volatile("fdc 0(%0)" : : "r"(a) : "memory");
+    __asm__ volatile("sync" : : : "memory");
+    for (uintptr_t a = p; a < e; a += step) __asm__ volatile("fic 0(%%sr4, %0)" : : "r"(a) : "memory");
+    __asm__ volatile("sync" : : : "memory");
 #else
     (void)begin;
     (void)end;

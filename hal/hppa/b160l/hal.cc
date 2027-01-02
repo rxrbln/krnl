@@ -34,11 +34,18 @@ static_assert(sizeof(TrapFrame32) == 192);
 static_assert(sizeof(TrapFrame32) <= sizeof(hal::TaskContext::storage));
 
 [[noreturn]] void hal_enter_user_mode_asm(const TrapFrame32* frame);
+extern char hppa_secondary_start[];
 void hppa_itlb_insert(uint32_t space, uint32_t va, uint32_t pa_field, uint32_t prot);
 void hppa_dtlb_insert(uint32_t space, uint32_t va, uint32_t pa_field, uint32_t prot);
 void hppa_tlb_purge_page(uint32_t space, uint32_t va);
+void hppa_tlb_flush_local();
 void hppa_fpu_save(void* dst);
 void hppa_fpu_load(const void* src);
+uint32_t hppa_kernel_cas32(volatile uint32_t* p, uint32_t is, uint32_t now);
+uint64_t hppa_kernel_cas64(volatile uint64_t* p, uint64_t is, uint64_t now);
+
+uint32_t g_hppa_cpu0_hpa = 0xFFFB0000u;
+uint32_t g_hppa_cpu_boot_stacks[16] = {};
 }
 
 namespace {
@@ -60,7 +67,13 @@ constexpr uint32_t kDinoIoAddrEn  = kDinoBase + 0x080u;
 constexpr uint32_t kDinoIrqMask   = kDinoBase + 0x004u; // IMR
 constexpr uint32_t kDinoIrqReq    = kDinoBase + 0x000u; // IRR0
 constexpr uint32_t kDinoPciMem    = 0xF2000000u;
-constexpr uint32_t kCpuRtcBase    = 0xFFFB0010u;
+constexpr uint32_t kDefaultCpuHpa = 0xFFFB0000u;
+constexpr uint32_t kMemRendez     = 0x00000010u; // SeaBIOS-hppa secondary CPU rendezvous address
+uint32_t g_rtc_base               = kDefaultCpuHpa + 0x10u;
+
+constexpr uint32_t kMaxCpus       = 16u;
+constexpr uint32_t kEirrTimerBit  = 0x80000000u; // EIR bit 0 (MSB) = Interval Timer
+constexpr uint32_t kEirrIpiBit    = 0x40000000u; // EIR bit 1 = SMP IPI
 
 constexpr uint32_t kPageZeroMaxMem = 0x39Cu; // IMM_MAX_MEM of the firmware's Page Zero: RAM from address 0 on
 
@@ -110,6 +123,54 @@ inline void wr_eirr(uint32_t v) {
 inline void wr_eiem(uint32_t v) {
     asm volatile("mtctl %0, %%cr15" : : "r"(v));
 }
+inline void wr_cr30(uintptr_t v) {
+    asm volatile("mtctl %0, %%cr30" : : "r"(v));
+}
+inline uintptr_t rd_cr30() {
+    uintptr_t v = 0;
+    asm volatile("mfctl %%cr30, %0" : "=r"(v));
+    return v;
+}
+
+struct alignas(64) HppaSpinLock {
+    uint32_t word = 1; // 1 = unlocked, 0 = locked (16-byte aligned for PA 1.1 ldcw)
+};
+
+struct HppaLockGuard {
+    HppaSpinLock& lock;
+    uint32_t old_psw = 0;
+    explicit HppaLockGuard(HppaSpinLock& l) : lock(l) {
+        asm volatile("rsm 1, %0" : "=r"(old_psw) :: "memory");
+        volatile uint32_t* const wp = &lock.word;
+        for (;;) {
+            uint32_t v = 0;
+            asm volatile("ldcw 0(%1), %0" : "=r"(v) : "r"(wp) : "memory");
+            if (v != 0) break;
+            while (*wp == 0) asm volatile("" ::: "memory");
+        }
+        asm volatile("sync" ::: "memory");
+    }
+    ~HppaLockGuard() {
+        asm volatile("sync" ::: "memory");
+        *static_cast<volatile uint32_t*>(&lock.word) = 1;
+        asm volatile("sync" ::: "memory");
+        if (old_psw & 1u) asm volatile("ssm 1, %%r0" ::: "memory");
+    }
+};
+
+struct alignas(64) PerCpuState {
+    uint32_t trap_stack_base; // offset 0: read by trap.S via mfctl %cr30
+    uint32_t cpu_id;
+    TrapFrame32* current_task;
+    hal::TaskContext* current_ctx;
+    hal::AspaceId current_aspace;
+    uint32_t eiem;
+    void (*entry)(hal::CpuId);
+    volatile uint32_t online;
+    alignas(64) uint8_t boot_stack[16384];
+    alignas(64) uint8_t trap_stack[16384];
+};
+static_assert(offsetof(PerCpuState, trap_stack_base) == 0);
 
 struct AspaceRec {
     hal::SoftPageTable pt;
@@ -121,13 +182,20 @@ hal::BootModule g_boot_modules[hal::kMaxBootModules];
 char            g_cmdline[256];
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
-TrapFrame32*  g_current_task = nullptr;
-hal::TaskContext* g_current_ctx = nullptr; // whose floating-point registers are loaded
-hal::AspaceId g_current_aspace = 0;
+PerCpuState g_cpus[kMaxCpus];
+uint32_t g_cpu_count = 1u;
+
+HppaSpinLock g_uart_lock;
+HppaSpinLock g_pci_lock;
+HppaSpinLock g_timer_lock;
 
 uint32_t g_last_it = 0;
 uint64_t g_it_accum = 0;
-uint32_t g_eiem = 0x80000000u; // Bit 0 (MSB) = Interval Timer
+
+inline PerCpuState* this_cpu() {
+    PerCpuState* c = reinterpret_cast<PerCpuState*>(rd_cr30());
+    return c ? c : &g_cpus[0];
+}
 
 void init_uart() {
     mmio_w8(kLasiSerial + hw::kUartIer, 0);
@@ -139,24 +207,34 @@ void init_uart() {
     mmio_w8(kLasiSerial + hw::kUartMcr, hw::kUartMcrStart);
 }
 
-void console_putc(char c) {
+void console_putc_raw(char c) {
     for (uint32_t i = 0; i < 100000u; ++i) {
         if ((mmio_r8(kLasiSerial + hw::kUartLsr) & hw::kUartLsrThre) != 0) break;
     }
     mmio_w8(kLasiSerial + 0, static_cast<uint8_t>(c));
 }
 
+void console_putc(char c) {
+    HppaLockGuard guard(g_uart_lock);
+    console_putc_raw(c);
+}
+
 void console_write(const char* s, size_t len) {
+    HppaLockGuard guard(g_uart_lock);
     for (size_t i = 0; i < len; ++i) {
-        if (s[i] == '\n') console_putc('\r');
-        console_putc(s[i]);
+        if (s[i] == '\n') console_putc_raw('\r');
+        console_putc_raw(s[i]);
     }
 }
 
 uint64_t read_it_64() {
+    HppaLockGuard guard(g_timer_lock);
     const uint32_t cur = rd_cr16();
-    g_it_accum += static_cast<uint32_t>(cur - g_last_it);
-    g_last_it = cur;
+    const int32_t delta = static_cast<int32_t>(cur - g_last_it);
+    if (delta > 0) {
+        g_it_accum += static_cast<uint32_t>(delta);
+        g_last_it = cur;
+    }
     return g_it_accum;
 }
 
@@ -169,11 +247,11 @@ void timer_set_next(uint64_t deadline_ticks) {
     const uint64_t us = deadline_ticks > now + 100u ? deadline_ticks - now : 100u; // never behind the counter
     const uint64_t cycles = (us > 10'000'000ULL ? 10'000'000ULL : us) * 250ULL;
     wr_cr16(rd_cr16() + static_cast<uint32_t>(cycles));
-    wr_eiem(g_eiem);
+    wr_eiem(this_cpu()->eiem);
 }
 
 uint64_t rtc_read_epoch() {
-    return static_cast<uint64_t>(mmio_r32(kCpuRtcBase));
+    return static_cast<uint64_t>(mmio_r32(g_rtc_base));
 }
 
 void register_callbacks(const hal::KernelCallbacks* cb) {
@@ -183,8 +261,9 @@ void register_callbacks(const hal::KernelCallbacks* cb) {
 
 bool irq_enable(hal::IrqId irq) {
     if (irq >= 32u) return false;
-    g_eiem |= (0x80000000u >> irq);
-    wr_eiem(g_eiem);
+    PerCpuState* cpu = this_cpu();
+    cpu->eiem |= (kEirrTimerBit >> irq);
+    wr_eiem(cpu->eiem);
     return true;
 }
 
@@ -224,13 +303,15 @@ hal::AspaceId aspace_create() {
 }
 
 void aspace_switch(hal::AspaceId id) {
-    g_current_aspace = id;
+    this_cpu()->current_aspace = id;
 }
 
 void aspace_destroy(hal::AspaceId id) {
     AspaceRec* rec = g_aspaces.get(id);
     if (!rec) return;
-    if (g_current_aspace == id) g_current_aspace = 0;
+    for (uint32_t i = 0; i < g_cpu_count; ++i) {
+        if (g_cpus[i].current_aspace == id) g_cpus[i].current_aspace = 0;
+    }
     // The next address space gets the number, and with it what the TLB still holds of this one.
     rec->pt.for_each(id_to_virt, [&](size_t page, uint64_t) {
         hppa_tlb_purge_page(static_cast<uint32_t>(id), kUserVirtBase + (static_cast<uint32_t>(page) << kPageShift));
@@ -295,7 +376,7 @@ void icache_sync(hal::PhysAddr, size_t) {
 bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     hal::PhysAddr pa = 0;
     uint32_t fl = 0;
-    if (!aspace_query_page(g_current_aspace, va, &pa, &fl)) return false;
+    if (!aspace_query_page(this_cpu()->current_aspace, va, &pa, &fl)) return false;
     if ((fl & (hal::kMapDevice | hal::kMapProtNone)) != 0) return false;
     if (write && (fl & hal::kMapWrite) == 0) return false;
     *out_pa = pa;
@@ -327,7 +408,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->r[26]  = static_cast<uint32_t>(arg0);
     f->r[27]  = kUserVirtBase; // $global$ = 0x10000000 (PA-RISC DP)
     f->r[30]  = static_cast<uint32_t>(user_sp);
-    f->sr4    = static_cast<uint32_t>(g_current_aspace);
+    f->sr4    = static_cast<uint32_t>(this_cpu()->current_aspace);
     ctx->fpu_valid = 1; // all zero: round to nearest
     ctx->step = false;
     ctx->tls = 0;
@@ -351,11 +432,11 @@ hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
 }
 
 void ctx_store(hal::TaskContext* ctx) {
-    if (ctx && ctx == g_current_ctx) hppa_fpu_save(ctx->fpu);
+    if (ctx && ctx == this_cpu()->current_ctx) hppa_fpu_save(ctx->fpu);
 }
 
 void ctx_load(const hal::TaskContext* ctx) {
-    if (ctx && ctx == g_current_ctx) hppa_fpu_load(ctx->fpu);
+    if (ctx && ctx == this_cpu()->current_ctx) hppa_fpu_load(ctx->fpu);
 }
 
 constexpr hal::RegDesc kRegs[] = {
@@ -416,13 +497,14 @@ bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
 
 void task_grant_io(hal::TaskContext*) {}
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    const bool changed = g_current_ctx != ctx;
-    if (changed) ctx_store(g_current_ctx);
-    g_current_ctx = ctx;
+    PerCpuState* cpu = this_cpu();
+    const bool changed = cpu->current_ctx != ctx;
+    if (changed) ctx_store(cpu->current_ctx);
+    cpu->current_ctx = ctx;
     if (changed) ctx_load(ctx);
-    g_current_task = ctx ? reinterpret_cast<TrapFrame32*>(ctx->storage) : nullptr;
-    if (aspace != hal::kInvalidAspace) g_current_aspace = aspace;
-    if (g_current_task) g_current_task->sr4 = static_cast<uint32_t>(g_current_aspace);
+    cpu->current_task = ctx ? reinterpret_cast<TrapFrame32*>(ctx->storage) : nullptr;
+    if (aspace != hal::kInvalidAspace) cpu->current_aspace = aspace;
+    if (cpu->current_task) cpu->current_task->sr4 = static_cast<uint32_t>(cpu->current_aspace);
 }
 
 // The program was interrupted in an operation that is to start again (abi/hppa.h). Until it goes on, its state tells where that was.
@@ -436,14 +518,16 @@ void restart_operation(TrapFrame32& f) {
 }
 
 [[noreturn]] void task_run_current() {
-    restart_operation(*g_current_task);
-    g_current_task->sr4 = static_cast<uint32_t>(g_current_aspace);
-    hal_enter_user_mode_asm(g_current_task);
+    PerCpuState* cpu = this_cpu();
+    restart_operation(*cpu->current_task);
+    cpu->current_task->sr4 = static_cast<uint32_t>(cpu->current_aspace);
+    hal_enter_user_mode_asm(cpu->current_task);
 }
 
 // Dino PCI config space (big-endian CPU, little-endian PCI data -> bswap32).
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
     if (bus != 0 || slot >= 32u || func >= 8u) return 0xFFFFFFFFu;
+    HppaLockGuard guard(g_pci_lock);
     const uint32_t addr = (static_cast<uint32_t>(bus) << 16) | (static_cast<uint32_t>(slot) << 11) |
                           (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu);
     mmio_w32(kDinoPciAddr, addr);
@@ -452,6 +536,7 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
     if (bus != 0 || slot >= 32u || func >= 8u) return;
+    HppaLockGuard guard(g_pci_lock);
     const uint32_t addr = (static_cast<uint32_t>(bus) << 16) | (static_cast<uint32_t>(slot) << 11) |
                           (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu);
     mmio_w32(kDinoPciAddr, addr);
@@ -490,14 +575,60 @@ void init_dino_pci() {
     }
 }
 
-hal::CpuId current_cpu_id() { return 0; }
-const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "unsupported"; }
-void ipi_send(hal::CpuId) {}
+uint32_t probe_smp_cpu_count(uint32_t cpu0_hpa) {
+    // QEMU maps fw_cfg (ctl = base+0, data = base+4) at 0xFFFA0000 or 0xFFFB0000 (whichever != CPU_HPA).
+    const uint32_t base = (cpu0_hpa == 0xFFFA0000u) ? 0xFFFB0000u : 0xFFFA0000u;
+    *reinterpret_cast<volatile uint16_t*>(base) = 0x0000u; // FW_CFG_SIGNATURE
+    asm volatile("sync" ::: "memory");
+    const uint8_t s0 = mmio_r8(base + 4u);
+    const uint8_t s1 = mmio_r8(base + 4u);
+    const uint8_t s2 = mmio_r8(base + 4u);
+    const uint8_t s3 = mmio_r8(base + 4u);
+    if (s0 != 'Q' || s1 != 'E' || s2 != 'M' || s3 != 'U') return 1u;
+    *reinterpret_cast<volatile uint16_t*>(base) = 0x0005u; // FW_CFG_NB_CPUS (LE uint16)
+    asm volatile("sync" ::: "memory");
+    const uint32_t lo = mmio_r8(base + 4u);
+    const uint32_t hi = mmio_r8(base + 4u);
+    uint32_t n = lo | (hi << 8);
+    if (n < 1u) n = 1u;
+    if (n > kMaxCpus) n = kMaxCpus;
+    return n;
+}
+
+hal::CpuId current_cpu_id() { return this_cpu()->cpu_id; }
+
+const char* cpu_start(hal::CpuId id, void (*entry)(hal::CpuId)) {
+    if (id == 0 || id >= g_cpu_count || !entry) return "invalid cpu";
+    g_cpus[id].entry = entry;
+    __atomic_store_n(&g_cpus[id].online, 0u, __ATOMIC_RELEASE);
+    mmio_w32(kMemRendez, reinterpret_cast<uint32_t>(hppa_secondary_start));
+    asm volatile("sync" ::: "memory");
+    // Wake secondary CPU from SeaBIOS idle loop (EIEM bit 31 = EIR value 0).
+    mmio_w32(g_hppa_cpu0_hpa + id * 0x1000u, 0u);
+    const uint64_t deadline = timer_now() + 500'000ULL;
+    while (__atomic_load_n(&g_cpus[id].online, __ATOMIC_ACQUIRE) == 0u) {
+        if (timer_now() >= deadline) {
+            mmio_w32(kMemRendez, 0u);
+            return "timeout";
+        }
+        asm volatile("nop" ::: "memory");
+    }
+    mmio_w32(kMemRendez, 0u);
+    return nullptr;
+}
+
+void ipi_send(hal::CpuId target) {
+    if (target >= g_cpu_count) return;
+    asm volatile("sync" ::: "memory");
+    // EIR value 1 sets EIRR bit 30 (kEirrIpiBit).
+    mmio_w32(g_hppa_cpu0_hpa + target * 0x1000u, 1u);
+}
+
 void cpu_idle() { asm volatile("nop"); }
 
 void wait_for_interrupt() {
-    // Enable external interrupts briefly and poll for IT/device IRQ.
-    asm volatile("ssm 0x01, %%r0\n\tnop\n\tnop\n\trsm 0x01, %%r0" ::: "memory");
+    // Enable external interrupts, pause until IRQ/IPI (PA-RISC idle hint; nop on real hw), then mask.
+    asm volatile("ssm 0x01, %%r0\n\tor %%r10, %%r10, %%r10\n\trsm 0x01, %%r0" ::: "memory");
 }
 
 [[noreturn]] void halt() {
@@ -518,63 +649,114 @@ void print_hex(uint32_t v) {
 
 } // namespace
 
-static void resume_task(TrapFrame32* frame) {
-    restart_operation(*g_current_task);
-    *frame = *g_current_task;
-    frame->sr4 = static_cast<uint32_t>(g_current_aspace);
+static void resume_task(PerCpuState* cpu, TrapFrame32* frame) {
+    restart_operation(*cpu->current_task);
+    *frame = *cpu->current_task;
+    frame->sr4 = static_cast<uint32_t>(cpu->current_aspace);
 }
 
 extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
+    PerCpuState* const cpu = this_cpu();
     const bool from_user = (frame->iiaoq0 & 3u) != 0u;
-    TrapFrame32* caller = (from_user && g_current_task) ? g_current_task : nullptr;
+    TrapFrame32* caller = (from_user && cpu->current_task) ? cpu->current_task : nullptr;
     if (caller) *caller = *frame;
 
     // Fast path: ITLB miss (vector 6) and DTLB miss (vector 15).
     if (from_user && (frame->vector == 6u || frame->vector == 15u)) {
         const bool is_inst = (frame->vector == 6u);
         const uint32_t va = is_inst ? (frame->iiaoq0 & ~3u) : frame->ior;
-        AspaceRec* rec = g_aspaces.get(g_current_aspace);
+        AspaceRec* rec = g_aspaces.get(cpu->current_aspace);
         if (rec && va >= kUserVirtBase && va < kUserVirtBase + kUserVirtSize) {
             const uint32_t entry = static_cast<uint32_t>(rec->pt.get((va - kUserVirtBase) >> kPageShift, id_to_virt));
             if ((entry & kSwPresent) && !(entry & kSwProtNone)) {
-                insert_tlb(is_inst, static_cast<uint32_t>(g_current_aspace), va, entry);
+                insert_tlb(is_inst, static_cast<uint32_t>(cpu->current_aspace), va, entry);
                 return;
             }
         }
         // Not mapped -> demand fault / user fault.
         if (g_callbacks && g_callbacks->on_user_fault) {
             g_callbacks->on_user_fault(frame->vector, frame->iiaoq0 & ~3u, va);
-            if (g_current_task) {
-                resume_task(frame);
+            if (cpu->current_task) {
+                resume_task(cpu, frame);
                 return;
             }
         }
         halt();
     }
 
-    // Vector 4: External interrupt (EIRR bit 0 = Interval Timer).
+    // Vector 4: External interrupt (EIRR bit 0 = Interval Timer, bit 1 = SMP IPI).
     if (frame->vector == 4u) {
-        uint32_t eirr = rd_eirr() & g_eiem;
+        uint32_t eirr = rd_eirr() & cpu->eiem;
         if (eirr) wr_eirr(eirr); // Clear handled bits (write-1-to-clear)
-        if (eirr & 0x80000000u) {
+        if (eirr & kEirrIpiBit) {
+            eirr &= ~kEirrIpiBit;
+            if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(cpu->cpu_id);
+        }
+        if (eirr & kEirrTimerBit) {
             (void)read_it_64();
+            eirr &= ~kEirrTimerBit;
             if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
-            eirr &= ~0x80000000u;
         }
         while (eirr) {
             const uint32_t irq = static_cast<uint32_t>(__builtin_clz(eirr));
-            eirr &= ~(0x80000000u >> irq);
+            eirr &= ~(kEirrTimerBit >> irq);
             if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         }
-        if (from_user && g_current_task) {
-            resume_task(frame);
+        if (from_user && cpu->current_task) {
+            resume_task(cpu, frame);
         }
         return;
     }
 
-    // Vector 9: Break instruction trap (break 8, 0 / break 0, 8 = syscall; break 0, 0 = breakpoint).
+    // Vector 9: Break instruction trap:
+    //   break 8, 0 / 0, 8  = syscall
+    //   break 9, 0 / 0, 9  = SMP-safe 32-bit CAS (r26=ptr, r25=expected, r24=desired -> r28=seen)
+    //   break 10, 0 / 0, 10 = SMP-safe 64-bit CAS (r26=ptr, r25:r24=expected, r23:r22=desired -> r28:r29=seen)
+    //   break 0, 0         = debugger breakpoint
     if (from_user && frame->vector == 9u) {
-        if (frame->iir == 0x00000008u || frame->iir == 0x00010000u) {
+        const uint32_t iir = frame->iir;
+        if (iir == 0x00000009u || iir == 0x00012000u || iir == 0x0000000au || iir == 0x00014000u) {
+            const bool is64 = (iir == 0x0000000au || iir == 0x00014000u);
+            const uint32_t va = frame->r[26];
+            const uint32_t align_mask = is64 ? 7u : 3u;
+            hal::PhysAddr page_pa = 0;
+            if ((va & align_mask) != 0u || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize ||
+                !translate_user(va, true, &page_pa)) {
+                if (g_callbacks && g_callbacks->on_user_fault) {
+                    g_callbacks->on_user_fault(20u, frame->iiaoq0 & ~3u, va);
+                    if (cpu->current_task) {
+                        resume_task(cpu, frame);
+                        return;
+                    }
+                }
+                halt();
+            }
+            const uintptr_t target_pa = static_cast<uintptr_t>(page_pa) + (va & (kPageSize - 1u));
+            if (is64) {
+                const uint64_t expected = (static_cast<uint64_t>(frame->r[25]) << 32) | frame->r[24];
+                const uint64_t desired  = (static_cast<uint64_t>(frame->r[23]) << 32) | frame->r[22];
+                const uint64_t seen = hppa_kernel_cas64(reinterpret_cast<volatile uint64_t*>(target_pa), expected, desired);
+                frame->r[28] = static_cast<uint32_t>(seen >> 32);
+                frame->r[29] = static_cast<uint32_t>(seen);
+                if (caller) {
+                    caller->r[28] = frame->r[28];
+                    caller->r[29] = frame->r[29];
+                }
+            } else {
+                const uint32_t seen = hppa_kernel_cas32(reinterpret_cast<volatile uint32_t*>(target_pa),
+                                                        frame->r[25], frame->r[24]);
+                frame->r[28] = seen;
+                if (caller) caller->r[28] = seen;
+            }
+            frame->iiaoq0 = frame->iiaoq1;
+            frame->iiaoq1 = frame->iiaoq0 + 4u;
+            if (caller) {
+                caller->iiaoq0 = frame->iiaoq0;
+                caller->iiaoq1 = frame->iiaoq1;
+            }
+            return;
+        }
+        if (iir == 0x00000008u || iir == 0x00010000u) {
             // Advance IIAOQ past the break instruction.
             if (caller) {
                 caller->iiaoq0 = caller->iiaoq1;
@@ -582,17 +764,17 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
             }
             if (g_callbacks && g_callbacks->on_syscall) {
                 const intptr_t res = g_callbacks->on_syscall(frame->r[20], frame->r[26], frame->r[25], frame->r[24]);
-                if (caller && g_current_task == caller) caller->r[28] = static_cast<uint32_t>(res);
-            } else if (caller && g_current_task == caller) {
+                if (caller && cpu->current_task == caller) caller->r[28] = static_cast<uint32_t>(res);
+            } else if (caller && cpu->current_task == caller) {
                 caller->r[28] = static_cast<uint32_t>(-1);
             }
-            if (g_current_task) {
-                resume_task(frame);
+            if (cpu->current_task) {
+                resume_task(cpu, frame);
             }
             return;
         }
-        if (frame->iir == 0u && caller && g_callbacks && g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
-            resume_task(frame);
+        if (iir == 0u && caller && g_callbacks && g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
+            resume_task(cpu, frame);
             return;
         }
     }
@@ -616,18 +798,47 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
                                       ? frame->ior
                                       : (frame->iiaoq0 & ~3u);
         g_callbacks->on_user_fault(frame->vector, frame->iiaoq0 & ~3u, fault_va);
-        if (g_current_task) {
-            resume_task(frame);
+        if (cpu->current_task) {
+            resume_task(cpu, frame);
             return;
         }
     }
     halt();
 }
 
+extern "C" [[noreturn]] void hal_secondary_main(uint32_t cpu_id) {
+    if (cpu_id >= kMaxCpus) halt();
+    PerCpuState* const cpu = &g_cpus[cpu_id];
+    cpu->cpu_id = cpu_id;
+    cpu->trap_stack_base = reinterpret_cast<uint32_t>(cpu->trap_stack);
+    cpu->eiem = kEirrTimerBit | kEirrIpiBit;
+    wr_cr30(reinterpret_cast<uintptr_t>(cpu));
+    wr_eiem(cpu->eiem);
+    __atomic_store_n(&cpu->online, 1u, __ATOMIC_RELEASE);
+    cpu->entry(cpu_id);
+    halt();
+}
+
 extern "C" [[noreturn]] void hal_main(uint32_t cmdline_pa) {
+    for (uint32_t i = 0; i < kMaxCpus; ++i) {
+        g_cpus[i].trap_stack_base = reinterpret_cast<uint32_t>(g_cpus[i].trap_stack);
+        g_cpus[i].cpu_id = i;
+        g_cpus[i].eiem = kEirrTimerBit | kEirrIpiBit;
+        g_hppa_cpu_boot_stacks[i] = reinterpret_cast<uint32_t>(g_cpus[i].boot_stack);
+    }
+    g_cpus[0].online = 1u;
+    wr_cr30(reinterpret_cast<uintptr_t>(&g_cpus[0]));
+
+    register uint32_t cpu0_hpa asm("r28") = 0;
+    asm volatile(".word 0x00e008bc" : "=r"(cpu0_hpa)); // mfctl %cr7, %r28
+    if (cpu0_hpa != 0u) g_hppa_cpu0_hpa = cpu0_hpa;
+    g_rtc_base = g_hppa_cpu0_hpa + 0x10u;
+
     init_uart();
     g_last_it = rd_cr16();
-    wr_eiem(g_eiem);
+    wr_eiem(g_cpus[0].eiem);
+
+    g_cpu_count = probe_smp_cpu_count(g_hppa_cpu0_hpa);
 
     if (cmdline_pa != 0u && cmdline_pa < 0x10000000u) {
         const char* src = reinterpret_cast<const char*>(cmdline_pa);
@@ -694,7 +905,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t cmdline_pa) {
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
+        .tlb_flush_cpu = hppa_tlb_flush_local,
         .wait_for_interrupt = wait_for_interrupt,
+        .tlb_flush_global_cpu = hppa_tlb_flush_local,
     };
 
     static const hal::BootInfo boot{
@@ -710,7 +923,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t cmdline_pa) {
         .mem_region_count = 1,
         .modules = g_boot_modules,
         .module_count = mod_count,
-        .cpu_count = 1,
+        .cpu_count = g_cpu_count,
         .idle_ticks = true,
         .console_kind = abi::kConsole16550Mmio,
         .console_io_port = 0,
