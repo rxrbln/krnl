@@ -296,6 +296,17 @@ public:
         return true;
     }
 
+    std::vector<PacketTime> new_packet_times(uint32_t stream, size_t known_bytes) const override {
+        if (streams_.empty() || stream || !streams_[0].block_align || !streams_[0].sample_rate) return {};
+        const StreamInfo& st = streams_[0];
+        const bool adpcm = st.codec == CodecId::AdpcmImaWav && st.block_align > 4 * st.channels;
+        const int64_t spb = adpcm ? 1 + ((st.block_align - 4u * st.channels) * 2u) / st.channels : 1;
+        const auto at = [&](size_t bytes) { return static_cast<int64_t>(bytes / st.block_align) * spb * 1000000 / st.sample_rate; };
+        const size_t known = known_bytes > data_off_ ? std::min(known_bytes - data_off_, data_len_) : 0;
+        if (at(known) >= at(data_len_)) return {};
+        return {{at(known), at(data_len_)}};
+    }
+
 private:
     const uint8_t*          data_ = nullptr;
     size_t                  size_ = 0;
