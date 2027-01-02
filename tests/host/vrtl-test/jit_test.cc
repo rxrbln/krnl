@@ -1198,6 +1198,37 @@ bool test_unreal_mode() {
     return run_once(false) && run_once(true);
 }
 
+static bool test_pascal_delay() {
+    Vm vm{};
+    Console console{};
+    PciBus pci{};
+    if (!vm.create_software(0x200000)) return false;
+    Dos dos{vm, console};
+    Machine machine(vm, console, pci, &dos);
+    dos.install(machine);
+    constexpr uint8_t code[] = {0xF7, 0xD0, 0xF7, 0xD2, 0xB9, 55, 0, 0xF7, 0xF1};
+    uint8_t* const p = vm.at(kData + kCode, sizeof(code));
+    to_guest(p, code);
+    abi::x86::VmRegs g{};
+    g.cr0 = hw::kCr0Pe;
+    g.cs = {0x0F, 0xFB, 0xFFFF, kData};
+    g.rip = kCode + 7;
+    g.rax = 0xABCD0003;
+    g.rdx = 0x12340037;
+    g.rcx = 55;
+    p[0] = 0x90;
+    if (dos.handle_divide_error(g)) return false;
+    p[0] = code[0];
+    g.rcx = 0;
+    if (dos.handle_divide_error(g)) return false;
+    g.rcx = 55;
+    g.cs.attrib |= hw::kSegDefault32;
+    if (dos.handle_divide_error(g)) return false;
+    g.cs.attrib &= ~hw::kSegDefault32;
+    return dos.handle_divide_error(g) && g.rip == kCode + sizeof(code) && g.rax == 0xABCDFFFF && g.rdx == 0x12340003 &&
+           machine.cycles_per_ms() == 65535u * 5u && !memcmp(p, code, sizeof(code));
+}
+
 static bool test_bios_banner_and_dos_hlt() {
     Vm vm{};
     Console console{};
@@ -3286,6 +3317,7 @@ int main(int argc, char** argv) {
         if (!test_sti_shadow()) printf("STI interrupt shadow: FAILED\n"), ++failed;
         if (!test_sb16_dma_id_and_probe()) printf("sb16 DSP 0xE2 / 1-byte DMA probe directed: FAILED\n"), ++failed;
         if (!test_unreal_mode()) printf("unreal mode directed: FAILED\n"), ++failed;
+        if (!test_pascal_delay()) printf("Turbo Pascal protected-mode delay: FAILED\n"), ++failed;
         if (!test_bios_banner_and_dos_hlt()) printf("bios banner / dos cli+hlt directed: FAILED\n"), ++failed;
         if (!test_sb16_dma_live_and_single_cycle()) printf("sb16 live DMA / single-cycle directed: FAILED\n"), ++failed;
         if (!test_vga_plane_after_out()) printf("VGA plane after OUT: FAILED\n"), ++failed;

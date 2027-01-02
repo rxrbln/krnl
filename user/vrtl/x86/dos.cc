@@ -258,12 +258,30 @@ void Dos::find_calibration() {
 }
 
 void Dos::program_call() {
-    constexpr uint32_t kDivisor = 55, kMost = 0xFFFF, kLoop = 5; // instructions of the loop that counts and waits
     const uint32_t code = linear(_g->cs.selector, _g->rip - sizeof(kCalibration));
     const uint8_t* const p = _vm.at(code, sizeof(kCalibration));
     if ((_g->cr0 & kCr0Pe) || !p || memcmp(p, kCalibration, sizeof(kCalibration) - 2u)) return;
-    const uint32_t loops = static_cast<uint32_t>(_g->rdx << 16) | static_cast<uint16_t>(_g->rax), per_ms = loops / kDivisor;
-    set16(_g->rax, per_ms < kMost ? per_ms : kMost), set16(_g->rdx, loops % kDivisor);
+    calibrate_delay(*_g);
+}
+
+// A DOS extender can load the protected-mode CRT after find_calibration() scanned the real-mode image.
+// Recover only an overflowing DIV CX at the end of the same sequence, leaving the loaded code intact.
+bool Dos::handle_divide_error(abi::x86::VmRegs& regs) {
+    constexpr uint32_t prefix = sizeof(kCalibration) - 2u;
+    if (!(regs.cr0 & kCr0Pe) || (regs.cr0 & kCr0Pg) || (regs.rflags & kEflagsVm) || (regs.cs.attrib & kSegDefault32) ||
+        regs.rip < prefix || regs.rip > 0xFFFEu || regs.rip + 1u > regs.cs.limit ||
+        static_cast<uint16_t>(regs.rcx) != 55 || static_cast<uint16_t>(regs.rdx) < 55) return false;
+    const uint8_t* const p = _vm.at(regs.cs.base + regs.rip - prefix, sizeof(kCalibration));
+    if (!p || memcmp(p, kCalibration, sizeof(kCalibration))) return false;
+    calibrate_delay(regs);
+    regs.rip = static_cast<uint16_t>(regs.rip + 2u);
+    return true;
+}
+
+void Dos::calibrate_delay(abi::x86::VmRegs& regs) {
+    constexpr uint32_t kDivisor = 55, kMost = 0xFFFF, kLoop = 5; // instructions of the loop that counts and waits
+    const uint32_t loops = static_cast<uint32_t>(regs.rdx << 16) | static_cast<uint16_t>(regs.rax), per_ms = loops / kDivisor;
+    set16(regs.rax, per_ms < kMost ? per_ms : kMost), set16(regs.rdx, loops % kDivisor);
     // It waits by the same loop, so the CPU gets the greatest speed that it can count.
     if (per_ms > kMost && _vm.software() && !_machine->cycles_per_ms()) _machine->set_cycles(kMost * kLoop);
 }
