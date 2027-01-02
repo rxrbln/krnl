@@ -20,6 +20,8 @@ public:
     virtual ~VideoDecoder() = default;
     virtual bool open(const StreamInfo& stream) = 0;
     virtual bool decode(const Packet& pkt, VideoFrame& out) = 0;
+    // Optional EOF drain for reordering / buffered (e.g. GPU HW) decoders.
+    virtual bool drain(VideoFrame&) { return false; }
     virtual void reset() {}
 };
 #endif
@@ -33,7 +35,8 @@ public:
 
     bool open(const StreamInfo& stream) override {
         stream_ = stream;
-        if (stream_.width == 0 || stream_.height == 0 || stream_.width > 16384 || stream_.height > 16384)
+        if (stream_.width == 0 || stream_.height == 0 || stream_.width > 16384 || stream_.height > 16384 ||
+            static_cast<uint64_t>(stream_.width) * stream_.height > 64ULL * 1024u * 1024u)
             return false;
         switch (stream_.codec) {
         case CodecId::RawRgba8:
@@ -56,20 +59,24 @@ public:
         const uint8_t* src = pkt.data.data();
         const size_t n = pkt.data.size();
 
-        out.width = w;
-        out.height = h;
-        out.format = PixelFormat::Rgba8;
-        out.pts_us = pkt.pts_us;
-        out.duration_us = pkt.duration_us;
-        out.rgba.resize(n_px * 4);
+        auto prepare_out = [&]() {
+            out.width = w;
+            out.height = h;
+            out.format = PixelFormat::Rgba8;
+            out.pts_us = pkt.pts_us;
+            out.duration_us = pkt.duration_us;
+            out.rgba.resize(n_px * 4);
+        };
 
         switch (stream_.codec) {
         case CodecId::RawRgba8:
             if (n < n_px * 4) return false;
+            prepare_out();
             std::memcpy(out.rgba.data(), src, n_px * 4);
             return true;
         case CodecId::RawBgra8:
             if (n < n_px * 4) return false;
+            prepare_out();
             for (size_t i = 0; i < n_px; ++i) {
                 out.rgba[i * 4 + 0] = src[i * 4 + 2];
                 out.rgba[i * 4 + 1] = src[i * 4 + 1];
@@ -79,6 +86,7 @@ public:
             return true;
         case CodecId::RawRgb24:
             if (n < n_px * 3) return false;
+            prepare_out();
             for (size_t i = 0; i < n_px; ++i) {
                 out.rgba[i * 4 + 0] = src[i * 3 + 0];
                 out.rgba[i * 4 + 1] = src[i * 3 + 1];
@@ -88,6 +96,7 @@ public:
             return true;
         case CodecId::RawBgr24:
             if (n < n_px * 3) return false;
+            prepare_out();
             for (size_t i = 0; i < n_px; ++i) {
                 out.rgba[i * 4 + 0] = src[i * 3 + 2];
                 out.rgba[i * 4 + 1] = src[i * 3 + 1];
@@ -101,6 +110,7 @@ public:
             const size_t y_sz = n_px;
             const size_t c_sz = static_cast<size_t>(cw) * ch;
             if (n < y_sz + c_sz * 2) return false;
+            prepare_out();
             yuv420p_to_rgba(src, w, src + y_sz, cw, src + y_sz + c_sz, cw, w, h, cs_, out.rgba.data());
             return true;
         }
@@ -110,12 +120,14 @@ public:
             const size_t y_sz = n_px;
             const size_t uv_sz = static_cast<size_t>(cw) * 2 * ch;
             if (n < y_sz + uv_sz) return false;
+            prepare_out();
             nv12_to_rgba(src, w, src + y_sz, cw * 2, w, h, cs_, out.rgba.data());
             return true;
         }
         case CodecId::RawYuy2: {
             uint32_t stride = 0;
             if (!yuy2_layout(w, h, 0, n, stride)) return false;
+            prepare_out();
             yuy2_to_rgba(src, stride, w, h, cs_, out.rgba.data());
             return true;
         }
@@ -168,7 +180,7 @@ public:
 
     bool decode(const Packet& pkt, VideoFrame& out) override {
         // VP8 RFC 6386 §9.1: bit 0 == 0 indicates intra/keyframe
-        if (pkt.data.size() < 10 || (pkt.data[0] & 1u) != 0) return false;
+        if (pkt.data.size() < 10 || pkt.data.size() > (64u << 20) || (pkt.data[0] & 1u) != 0) return false;
         // Wrap VP8 bitstream in a minimal 20-byte RIFF/WEBP/VP8 container header
         const uint32_t vp8_sz = static_cast<uint32_t>(pkt.data.size());
         const uint32_t pad = vp8_sz & 1u;

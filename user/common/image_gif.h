@@ -142,8 +142,8 @@ inline bool decode_gif_frames(const uint8_t* data, size_t len,
             pos += bsz;
         }
 
-        // LZW decode
-        const int clear_code = 1 << (min_code <= 11 ? min_code : 0);
+        // LZW decode (GIF89a max min_code is 8)
+        const int clear_code = 1 << (min_code <= 8 ? min_code : 0);
         const int eoi_code = clear_code + 1;
         const int first_size = min_code + 1;
         int code_size = first_size;
@@ -163,7 +163,7 @@ inline bool decode_gif_frames(const uint8_t* data, size_t len,
         int prev_code = -1;
         uint8_t first_char = 0;
 
-        while (min_code >= 1 && min_code <= 11 && indices.size() < n_sub_px) {
+        while (min_code >= 1 && min_code <= 8 && indices.size() < n_sub_px) {
             while (bitcnt < code_size && lpos < lzw.size()) {
                 bitbuf |= static_cast<uint32_t>(lzw[lpos++]) << bitcnt;
                 bitcnt += 8;
@@ -205,7 +205,7 @@ inline bool decode_gif_frames(const uint8_t* data, size_t len,
                 prefix[next_code] = prev_code;
                 suffix[next_code] = first_char;
                 ++next_code;
-                if (next_code == (1 << code_size) && code_size < 12) ++code_size;
+                if (next_code >= (1 << code_size) && code_size < 12) ++code_size;
             }
             prev_code = in_code;
         }

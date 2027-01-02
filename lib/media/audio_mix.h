@@ -23,14 +23,15 @@ public:
 
     // Adds the next frames to `stereo` and returns how many there were. A change of the volume is spread over them
     size_t mix(float* stereo, size_t frames) {
-        const float step = (_gain - _heard) / static_cast<float>(std::max<size_t>(frames, 1));
         const size_t n = std::min(frames, waiting());
+        if (n == 0) return 0;
+        const float step = (_gain - _heard) / static_cast<float>(std::max<size_t>(frames, 1));
         for (size_t i = 0; i < n; ++i) {
             _heard += step;
             stereo[i * 2] += _wait[_at + i * 2] * _heard;
             stereo[i * 2 + 1] += _wait[_at + i * 2 + 1] * _heard;
         }
-        _heard = _gain;
+        if (n == frames) _heard = _gain;
         _at += n * 2;
         return n;
     }
@@ -51,6 +52,8 @@ public:
     double position() const { return _pos; }
     // `at(i)` gives the two samples of frame i, silence outside of what there is; kHop frames are added to `out`
     template<class At> void step(double speed, const At& at, std::vector<float>& out) {
+        if (!(speed > 0.0) || speed > 16.0) speed = 1.0;
+        if (!(_pos >= 0.0) || _pos > 1e15) _pos = 0.0;
         int64_t from = static_cast<int64_t>(_pos);
         if (_last >= 0) from = best_fit(from, _last + static_cast<int64_t>(kHop), at);
         for (size_t i = 0; i < kHop; ++i) {
@@ -91,8 +94,10 @@ private:
             for (int64_t s = a; s <= b; s += step)
                 if (const double v = score(s); v > best_score) best_score = v, best = s;
         };
-        search(from - static_cast<int64_t>(kSeek), from + static_cast<int64_t>(kSeek), 8);
-        search(best - 7, best + 7, 1);
+        const int64_t lo = from - static_cast<int64_t>(kSeek);
+        const int64_t hi = from + static_cast<int64_t>(kSeek);
+        search(lo, hi, 8);
+        search(std::max(lo, best - 7), std::min(hi, best + 7), 1);
         return best;
     }
 };

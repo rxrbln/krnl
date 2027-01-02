@@ -132,7 +132,7 @@ public:
     bool decode_all_audio(AudioFrame& out, uint32_t target_rate = 0, uint32_t target_channels = 0, float gain = 1.0f) {
         out = AudioFrame{};
         if (!demuxer_ || !audio_dec_ || audio_idx_ < 0) return false;
-        demuxer_->seek_us(0);
+        this->seek_us(0);
 
         AudioFrame raw;
         AudioFrame chunk;

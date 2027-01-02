@@ -51,7 +51,7 @@ public:
         const size_t avail = byte_off < total_bytes ? (total_bytes - byte_off) : 0;
         uint32_t word = 0;
         if (avail >= 4) {
-            std::memcpy(&word, data_ + byte_off, 4);
+            word = abi::rd_le32(data_ + byte_off);
         } else {
             for (size_t i = 0; i < avail; ++i)
                 word |= static_cast<uint32_t>(data_[byte_off + i]) << (i * 8u);
@@ -1041,10 +1041,15 @@ private:
         }
 
         if (is_intra && band.is_2d_trans) {
-            prev_dc += coeffs[0];
+            const int64_t next_dc = static_cast<int64_t>(prev_dc) + static_cast<int64_t>(coeffs[0]);
+            prev_dc = static_cast<int32_t>(std::clamp<int64_t>(next_dc, -1048576, 1048576));
             coeffs[0] = prev_dc;
             col_flags[0] |= (prev_dc != 0) ? 1u : 0u;
         }
+
+        const size_t buf_total = band.bufs[dst_buf_].size();
+        const size_t need_end = static_cast<size_t>(offs) + static_cast<size_t>(blk_size - 1u) * band.pitch + blk_size;
+        if (blk_size == 0 || band.pitch < blk_size || need_end > buf_total) return false;
 
         int16_t* dst = band.bufs[dst_buf_].data() + offs;
         const ptrdiff_t pitch = static_cast<ptrdiff_t>(band.pitch);
@@ -1387,7 +1392,11 @@ private:
     }
 
     bool decode_packet_internal(const uint8_t* data, size_t size, bool& produced) {
-        if (damaged_) return false;
+        if (damaged_) {
+            // Allow recovery on a clean intra frame (Indeo 4 sync 0x3FFF8, frame_type == 0)
+            if (!data || size < 6) return false;
+            damaged_ = false;
+        }
         if (!decode_single_frame(data, size, current_, produced, true)) {
             damaged_ = true;
             return false;

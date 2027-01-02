@@ -69,6 +69,8 @@ inline bool probe_image(const uint8_t* data, size_t len, ImageInfo& out) {
 
     case CodecId::Bmp: {
         if (len < 26) return false;
+        const uint32_t dib_sz = abi::rd_le32(data + 14);
+        if (dib_sz < 40u) return false;
         int32_t w = static_cast<int32_t>(abi::rd_le32(data + 18));
         int32_t h = static_cast<int32_t>(abi::rd_le32(data + 22));
         if (w <= 0 || h == 0 || h == INT32_MIN) return false;
@@ -86,7 +88,7 @@ inline bool probe_image(const uint8_t* data, size_t len, ImageInfo& out) {
         return out.width > 0 && out.height > 0;
 
     case CodecId::Webp:
-        if (len < 30) return false;
+        if (len < 25) return false;
         if (std::memcmp(data + 12, "VP8X", 4) == 0 && len >= 30) {
             out.width = 1u + (static_cast<uint32_t>(data[24]) | (static_cast<uint32_t>(data[25]) << 8) | (static_cast<uint32_t>(data[26]) << 16));
             out.height = 1u + (static_cast<uint32_t>(data[27]) | (static_cast<uint32_t>(data[28]) << 8) | (static_cast<uint32_t>(data[29]) << 16));
@@ -142,9 +144,14 @@ inline bool probe_image(const uint8_t* data, size_t len, ImageInfo& out) {
                 else if (data[p] <= ' ') ++p;
                 else break;
             }
-            int v = 0;
-            while (p < len && data[p] >= '0' && data[p] <= '9') v = v * 10 + (data[p++] - '0');
-            return v;
+            uint64_t v = 0;
+            bool any = false;
+            while (p < len && data[p] >= '0' && data[p] <= '9') {
+                any = true;
+                v = v * 10u + static_cast<uint64_t>(data[p++] - '0');
+                if (v > 1000000u) return -1;
+            }
+            return any ? static_cast<int>(v) : -1;
         };
         int w = next_int(), h = next_int(), mv = next_int();
         if (w <= 0 || h <= 0 || mv <= 0) return false;
@@ -154,8 +161,14 @@ inline bool probe_image(const uint8_t* data, size_t len, ImageInfo& out) {
         return true;
     }
 
-    case CodecId::Jxl:
-        return true; // dimensions parsed by decode_jxl
+    case CodecId::Jxl: {
+        usr::JxlInfo ji{};
+        if (!usr::probe_jxl(data, len, ji)) return false;
+        out.width = ji.width;
+        out.height = ji.height;
+        out.has_alpha = ji.has_alpha;
+        return out.width > 0 && out.height > 0;
+    }
 
     default:
         return false;
@@ -164,6 +177,8 @@ inline bool probe_image(const uint8_t* data, size_t len, ImageInfo& out) {
 
 inline bool decode_bmp(const uint8_t* data, size_t len, ImageFrame& out) {
     if (!data || len < 54 || data[0] != 'B' || data[1] != 'M') return false;
+    uint32_t dib_sz = abi::rd_le32(data + 14);
+    if (dib_sz < 40u) return false;
     uint32_t off = abi::rd_le32(data + 10);
     int32_t w = static_cast<int32_t>(abi::rd_le32(data + 18));
     int32_t h_raw = static_cast<int32_t>(abi::rd_le32(data + 22));
@@ -173,7 +188,7 @@ inline bool decode_bmp(const uint8_t* data, size_t len, ImageFrame& out) {
     bool top_down = h_raw < 0;
     uint32_t h = static_cast<uint32_t>(top_down ? -h_raw : h_raw);
     uint32_t uw = static_cast<uint32_t>(w);
-    if (uw > 16384 || h > 16384) return false;
+    if (uw > 16384 || h > 16384 || static_cast<uint64_t>(uw) * h > 64ULL * 1024u * 1024u) return false;
     size_t row_bytes = ((static_cast<size_t>(uw) * (bpp / 8u) + 3u) & ~size_t{3});
     if (off > len || row_bytes * h > len - off) return false;
 
@@ -207,12 +222,20 @@ inline bool decode_pnm(const uint8_t* data, size_t len, ImageFrame& out) {
             else if (data[p] <= ' ') ++p;
             else break;
         }
-        int v = 0;
-        while (p < len && data[p] >= '0' && data[p] <= '9') v = v * 10 + (data[p++] - '0');
-        return v;
+        uint64_t v = 0;
+        bool any = false;
+        while (p < len && data[p] >= '0' && data[p] <= '9') {
+            any = true;
+            v = v * 10u + static_cast<uint64_t>(data[p++] - '0');
+            if (v > 1000000u) return -1;
+        }
+        return any ? static_cast<int>(v) : -1;
     };
     int w = next_int(), h = next_int(), maxv = next_int();
-    if (w <= 0 || h <= 0 || maxv != 255 || w > 16384 || h > 16384 || p >= len) return false;
+    if (w <= 0 || h <= 0 || maxv != 255 || w > 16384 || h > 16384 ||
+        static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > 64ULL * 1024u * 1024u ||
+        p >= len || data[p] > ' ')
+        return false;
     ++p; // single whitespace delimiter
     const size_t n_px = static_cast<size_t>(w) * static_cast<size_t>(h);
     const size_t need = n_px * (gray ? 1u : 3u);
@@ -242,10 +265,15 @@ inline bool decode_pnm(const uint8_t* data, size_t len, ImageFrame& out) {
 // Quite OK Image (QOI) lossless codec: fast, minimal, big-endian wire format.
 inline bool decode_qoi(const uint8_t* data, size_t len, ImageFrame& out) {
     if (!data || len < 22 || std::memcmp(data, "qoif", 4) != 0) return false;
+    static constexpr uint8_t kEnd[8] = {0, 0, 0, 0, 0, 0, 0, 1};
+    if (std::memcmp(data + len - 8, kEnd, 8) != 0) return false;
     uint32_t w = abi::rd_be32(data + 4);
     uint32_t h = abi::rd_be32(data + 8);
     uint8_t channels = data[12];
-    if (w == 0 || h == 0 || w > 16384 || h > 16384 || (channels != 3 && channels != 4)) return false;
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 ||
+        static_cast<uint64_t>(w) * h > 64ULL * 1024u * 1024u ||
+        (channels != 3 && channels != 4))
+        return false;
 
     const size_t n_px = static_cast<size_t>(w) * h;
     out.width = w;
@@ -262,8 +290,10 @@ inline bool decode_qoi(const uint8_t* data, size_t len, ImageFrame& out) {
     for (size_t i = 0; i < n_px; ++i) {
         if (run > 0) {
             --run;
-        } else if (p < end) {
+        } else {
+            if (p >= end) return false;
             uint8_t b1 = data[p++];
+            bool update_idx = true;
             if (b1 == 0xFE) {
                 if (p + 3 > end) return false;
                 px[0] = data[p++]; px[1] = data[p++]; px[2] = data[p++];
@@ -272,6 +302,7 @@ inline bool decode_qoi(const uint8_t* data, size_t len, ImageFrame& out) {
                 px[0] = data[p++]; px[1] = data[p++]; px[2] = data[p++]; px[3] = data[p++];
             } else if ((b1 & 0xC0u) == 0x00u) {
                 std::memcpy(px, index[b1], 4);
+                update_idx = false;
             } else if ((b1 & 0xC0u) == 0x40u) {
                 px[0] = static_cast<uint8_t>(px[0] + ((b1 >> 4) & 3) - 2);
                 px[1] = static_cast<uint8_t>(px[1] + ((b1 >> 2) & 3) - 2);
@@ -285,12 +316,15 @@ inline bool decode_qoi(const uint8_t* data, size_t len, ImageFrame& out) {
                 px[2] = static_cast<uint8_t>(px[2] + vg - 8 + (b2 & 0x0F));
             } else {
                 run = (b1 & 0x3F);
+                update_idx = false;
             }
-            unsigned hidx = (static_cast<unsigned>(px[0]) * 3u +
-                             static_cast<unsigned>(px[1]) * 5u +
-                             static_cast<unsigned>(px[2]) * 7u +
-                             static_cast<unsigned>(px[3]) * 11u) & 63u;
-            std::memcpy(index[hidx], px, 4);
+            if (update_idx) {
+                unsigned hidx = (static_cast<unsigned>(px[0]) * 3u +
+                                 static_cast<unsigned>(px[1]) * 5u +
+                                 static_cast<unsigned>(px[2]) * 7u +
+                                 static_cast<unsigned>(px[3]) * 11u) & 63u;
+                std::memcpy(index[hidx], px, 4);
+            }
         }
         std::memcpy(out.pixels.data() + i * 4, px, 4);
     }

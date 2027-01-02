@@ -55,6 +55,7 @@ enum class CodecId : uint16_t {
     PcmF32LE,
     PcmF32BE,
     PcmF64LE,
+    PcmF64BE,
     PcmMulaw,
     PcmAlaw,
     AdpcmImaWav,
@@ -101,8 +102,12 @@ enum class PixelFormat : uint8_t {
 
 enum class SampleFormat : uint8_t {
     Unknown = 0,
+    U8,       // Interleaved unsigned 8-bit PCM
     S16,      // Interleaved signed 16-bit host-endian PCM
+    S24,      // Interleaved signed 24-bit packed 3-byte PCM
+    S32,      // Interleaved signed 32-bit host-endian PCM
     F32,      // Interleaved 32-bit IEEE float [-1.0, 1.0]
+    F64,      // Interleaved 64-bit IEEE float [-1.0, 1.0]
 };
 
 enum class ColorSpace : uint8_t {
@@ -120,7 +125,30 @@ struct Rational {
     }
     int64_t to_us(int64_t ticks) const {
         if (den <= 0 || num <= 0) return 0;
-        return (ticks * num * 1000000LL) / den;
+        const bool neg = ticks < 0;
+        const uint64_t ut = neg ? (0ULL - static_cast<uint64_t>(ticks)) : static_cast<uint64_t>(ticks);
+        const uint64_t un = static_cast<uint64_t>(num);
+        const uint64_t ud = static_cast<uint64_t>(den);
+        const uint64_t q = ut / ud;
+        const uint64_t r = ut % ud;
+        uint64_t res = 0;
+        const uint64_t max_i64 = static_cast<uint64_t>(INT64_MAX);
+        if (un > max_i64 / 1000000ULL || q > max_i64 / (un * 1000000ULL)) {
+            const double d = (static_cast<double>(ut) * static_cast<double>(un) * 1000000.0) / static_cast<double>(ud);
+            res = (d >= static_cast<double>(max_i64)) ? max_i64 : static_cast<uint64_t>(d);
+        } else {
+            const uint64_t scale = un * 1000000ULL;
+            const uint64_t hi = q * scale;
+            uint64_t lo = 0;
+            if (r <= UINT64_MAX / scale) {
+                lo = (r * scale) / ud;
+            } else {
+                const double frac = (static_cast<double>(r) * static_cast<double>(scale)) / static_cast<double>(ud);
+                lo = (frac >= static_cast<double>(max_i64)) ? max_i64 : static_cast<uint64_t>(frac);
+            }
+            res = (hi > max_i64 - lo) ? max_i64 : (hi + lo);
+        }
+        return neg ? -static_cast<int64_t>(res) : static_cast<int64_t>(res);
     }
 };
 
@@ -201,8 +229,12 @@ struct AudioFrame {
     void to_s16le(std::vector<int16_t>& out) const {
         out.resize(samples.size());
         for (size_t i = 0; i < samples.size(); ++i) {
-            float v = std::clamp(samples[i], -1.0f, 1.0f);
-            int32_t s = static_cast<int32_t>(v * 32767.0f + (v >= 0.0f ? 0.5f : -0.5f));
+            float v = samples[i];
+            if (!(v == v)) v = 0.0f; // NaN-safe without needing <cmath>
+            if (v > 1.0f) v = 1.0f;
+            else if (v < -1.0f) v = -1.0f;
+            const double scaled = static_cast<double>(v) * (v >= 0.0f ? 32767.0 : 32768.0);
+            int32_t s = static_cast<int32_t>(scaled + (scaled >= 0.0 ? 0.5 : -0.5));
             out[i] = static_cast<int16_t>(std::clamp<int32_t>(s, -32768, 32767));
         }
     }
@@ -411,6 +443,7 @@ inline const char* codec_name(CodecId id) {
     case CodecId::PcmF32LE:    return "pcm_f32le";
     case CodecId::PcmF32BE:    return "pcm_f32be";
     case CodecId::PcmF64LE:    return "pcm_f64le";
+    case CodecId::PcmF64BE:    return "pcm_f64be";
     case CodecId::PcmMulaw:    return "pcm_mulaw";
     case CodecId::PcmAlaw:     return "pcm_alaw";
     case CodecId::AdpcmImaWav: return "adpcm_ima_wav";
@@ -433,6 +466,7 @@ inline const char* codec_name(CodecId id) {
     case CodecId::H264:        return "h264";
     case CodecId::Hevc:        return "hevc";
     case CodecId::Theora:      return "theora";
+    case CodecId::Indeo4:      return "indeo4";
     case CodecId::Png:         return "png";
     case CodecId::Jpeg:        return "jpeg";
     case CodecId::Jxl:         return "jxl";

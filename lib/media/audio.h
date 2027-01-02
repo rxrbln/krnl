@@ -19,6 +19,11 @@ public:
     virtual ~AudioDecoder() = default;
     virtual bool open(const StreamInfo& stream) = 0;
     virtual bool decode(const Packet& pkt, AudioFrame& out) = 0;
+    // Optional bit-exact MSB-aligned signed 32-bit integer decode for lossless PCM/FLAC
+    // (preserves full 24/32-bit precision without float32 24-bit mantissa truncation).
+    virtual bool decode_s32(const Packet&, std::vector<int32_t>&, uint32_t&, uint32_t&, uint32_t&) {
+        return false;
+    }
     virtual void reset() {}
 };
 
@@ -29,7 +34,9 @@ class PcmAudioDecoder final : public AudioDecoder {
 public:
     bool open(const StreamInfo& stream) override {
         stream_ = stream;
-        if (stream_.channels == 0 || stream_.sample_rate == 0) return false;
+        if (stream_.channels == 0 || stream_.channels > 32u ||
+            stream_.sample_rate == 0 || stream_.sample_rate > 768000u)
+            return false;
         switch (stream_.codec) {
         case CodecId::PcmU8:
         case CodecId::PcmS8:
@@ -42,10 +49,77 @@ public:
         case CodecId::PcmF32LE:
         case CodecId::PcmF32BE:
         case CodecId::PcmF64LE:
+        case CodecId::PcmF64BE:
         case CodecId::PcmMulaw:
         case CodecId::PcmAlaw:
         case CodecId::AdpcmImaWav:
             return true;
+        default:
+            return false;
+        }
+    }
+
+    bool decode_s32(const Packet& pkt, std::vector<int32_t>& out, uint32_t& out_rate,
+                    uint32_t& out_ch, uint32_t& out_bits) override {
+        out.clear();
+        if (pkt.data.empty()) return false;
+        const uint8_t* p = pkt.data.data();
+        const size_t n = pkt.data.size();
+        const uint32_t ch = stream_.channels;
+        out_rate = stream_.sample_rate;
+        out_ch = ch;
+
+        auto push_int = [&](size_t bps, uint32_t bits, auto decode_fn) -> bool {
+            const size_t frame_bytes = bps * ch;
+            if (frame_bytes == 0 || n < frame_bytes) return false;
+            const size_t frames = n / frame_bytes;
+            if (frames > SIZE_MAX / ch) return false;
+            const size_t total = frames * ch;
+            out_bits = bits;
+            out.resize(total);
+            for (size_t i = 0; i < total; ++i) out[i] = decode_fn(p + i * bps);
+            return true;
+        };
+
+        switch (stream_.codec) {
+        case CodecId::PcmU8:
+            return push_int(1, 8, [](const uint8_t* s) -> int32_t {
+                return static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(s[0]) - 128) << 24);
+            });
+        case CodecId::PcmS8:
+            return push_int(1, 8, [](const uint8_t* s) -> int32_t {
+                return static_cast<int32_t>(static_cast<uint32_t>(static_cast<int8_t>(s[0])) << 24);
+            });
+        case CodecId::PcmS16LE:
+            return push_int(2, 16, [](const uint8_t* s) -> int32_t {
+                return static_cast<int32_t>(static_cast<uint32_t>(abi::rd_le16(s)) << 16);
+            });
+        case CodecId::PcmS16BE:
+            return push_int(2, 16, [](const uint8_t* s) -> int32_t {
+                return static_cast<int32_t>(static_cast<uint32_t>(abi::rd_be16(s)) << 16);
+            });
+        case CodecId::PcmS24LE:
+            return push_int(3, 24, [](const uint8_t* s) -> int32_t {
+                const uint32_t u = (static_cast<uint32_t>(s[0]) << 8) |
+                                   (static_cast<uint32_t>(s[1]) << 16) |
+                                   (static_cast<uint32_t>(s[2]) << 24);
+                return static_cast<int32_t>(u);
+            });
+        case CodecId::PcmS24BE:
+            return push_int(3, 24, [](const uint8_t* s) -> int32_t {
+                const uint32_t u = (static_cast<uint32_t>(s[0]) << 24) |
+                                   (static_cast<uint32_t>(s[1]) << 16) |
+                                   (static_cast<uint32_t>(s[2]) << 8);
+                return static_cast<int32_t>(u);
+            });
+        case CodecId::PcmS32LE:
+            return push_int(4, 32, [](const uint8_t* s) -> int32_t {
+                return static_cast<int32_t>(abi::rd_le32(s));
+            });
+        case CodecId::PcmS32BE:
+            return push_int(4, 32, [](const uint8_t* s) -> int32_t {
+                return static_cast<int32_t>(abi::rd_be32(s));
+            });
         default:
             return false;
         }
@@ -71,6 +145,7 @@ public:
             size_t frame_bytes = bps * ch;
             if (frame_bytes == 0 || n < frame_bytes) return false;
             size_t frames = n / frame_bytes;
+            if (frames > SIZE_MAX / ch) return false;
             out.frames = static_cast<uint32_t>(frames);
             out.samples.resize(frames * ch);
             for (size_t i = 0; i < frames * ch; ++i) {
@@ -125,21 +200,28 @@ public:
                 uint32_t u = abi::rd_le32(s);
                 float f = 0.0f;
                 std::memcpy(&f, &u, 4);
-                return f;
+                return std::isfinite(f) ? f : 0.0f;
             });
         case CodecId::PcmF32BE:
             return push_sample_bytes(4, [](const uint8_t* s) -> float {
                 uint32_t u = abi::rd_be32(s);
                 float f = 0.0f;
                 std::memcpy(&f, &u, 4);
-                return f;
+                return std::isfinite(f) ? f : 0.0f;
             });
         case CodecId::PcmF64LE:
             return push_sample_bytes(8, [](const uint8_t* s) -> float {
                 uint64_t u = abi::rd_le64(s);
                 double d = 0.0;
                 std::memcpy(&d, &u, 8);
-                return static_cast<float>(d);
+                return std::isfinite(d) ? static_cast<float>(d) : 0.0f;
+            });
+        case CodecId::PcmF64BE:
+            return push_sample_bytes(8, [](const uint8_t* s) -> float {
+                uint64_t u = abi::rd_be64(s);
+                double d = 0.0;
+                std::memcpy(&d, &u, 8);
+                return std::isfinite(d) ? static_cast<float>(d) : 0.0f;
             });
         case CodecId::PcmMulaw:
             return push_sample_bytes(1, [](const uint8_t* s) -> float {
@@ -212,6 +294,13 @@ private:
                 for (uint32_t c = 0; c < ch; ++c) out.samples.push_back(blk[c][i]);
             }
         }
+        if (ch == 1u) {
+            while (pos < len) {
+                uint8_t byte = data[pos++];
+                out.samples.push_back(step_nibble(0, byte & 0x0Fu));
+                out.samples.push_back(step_nibble(0, byte >> 4));
+            }
+        }
         out.frames = static_cast<uint32_t>(out.samples.size() / ch);
         return out.frames > 0;
     }
@@ -227,8 +316,21 @@ public:
     bool open(const StreamInfo& stream) override {
         stream_ = stream;
         if (stream_.codec != CodecId::Flac) return false;
-        if (stream_.extradata.size() >= 34) {
-            const uint8_t* si = stream_.extradata.data();
+        // Locate raw 34-byte STREAMINFO in:
+        // - raw STREAMINFO (34 bytes, from native FLAC / Ogg FLAC)
+        // - MKV A_FLAC CodecPrivate ("fLaC" + 4-byte block header + 34-byte STREAMINFO = 42+ bytes)
+        // - MP4 dfLa FullBox body (4-byte version/flags + 4-byte block header + 34-byte STREAMINFO = 42+ bytes)
+        const uint8_t* si = nullptr;
+        const auto& ex = stream_.extradata;
+        if (ex.size() >= 42 && std::memcmp(ex.data(), "fLaC", 4) == 0 && (ex[4] & 0x7Fu) == 0) {
+            si = ex.data() + 8;
+        } else if (ex.size() >= 42 && ex[0] == 0 && ex[1] == 0 && ex[2] == 0 && ex[3] == 0 &&
+                   (ex[4] & 0x7Fu) == 0 && ((static_cast<uint32_t>(ex[5]) << 16) | (static_cast<uint32_t>(ex[6]) << 8) | ex[7]) == 34u) {
+            si = ex.data() + 8;
+        } else if (ex.size() >= 34) {
+            si = ex.data();
+        }
+        if (si) {
             uint32_t packed = (static_cast<uint32_t>(si[10]) << 16) |
                               (static_cast<uint32_t>(si[11]) << 8) | si[12];
             default_rate_ = packed >> 4;
@@ -239,7 +341,7 @@ public:
             default_ch_ = stream_.channels;
             default_bps_ = stream_.bits_per_sample ? stream_.bits_per_sample : 16;
         }
-        return default_rate_ > 0 && default_ch_ > 0 && default_ch_ <= 8;
+        return default_rate_ > 0 && default_rate_ <= 768000u && default_ch_ > 0 && default_ch_ <= 8;
     }
 
     bool decode(const Packet& pkt, AudioFrame& out) override {
@@ -251,11 +353,30 @@ public:
         if (pkt.data.size() < 6) return false;
 
         BitReader br(pkt.data.data(), pkt.data.size());
+        uint32_t first_rate = 0, first_ch = 0;
         while (br.bits_left() >= 48) {
-            if (!decode_frame(br, out)) break;
+            if (!decode_frame(br, &out, nullptr, first_rate, first_ch)) break;
         }
         if (out.channels > 0) out.frames = static_cast<uint32_t>(out.samples.size() / out.channels);
         return out.frames > 0;
+    }
+
+    bool decode_s32(const Packet& pkt, std::vector<int32_t>& out, uint32_t& out_rate,
+                    uint32_t& out_ch, uint32_t& out_bits) override {
+        out.clear();
+        out_rate = default_rate_;
+        out_ch = default_ch_;
+        out_bits = default_bps_;
+        if (pkt.data.size() < 6) return false;
+
+        BitReader br(pkt.data.data(), pkt.data.size());
+        uint32_t first_rate = 0, first_ch = 0;
+        while (br.bits_left() >= 48) {
+            if (!decode_frame(br, nullptr, &out, first_rate, first_ch, &out_bits)) break;
+        }
+        if (first_rate) out_rate = first_rate;
+        if (first_ch) out_ch = first_ch;
+        return !out.empty() && out_ch > 0;
     }
 
 private:
@@ -285,13 +406,22 @@ private:
             return true;
         }
 
-        bool read_signed(uint32_t n, int32_t& out) {
-            uint32_t u = 0;
-            if (!read_bits(n, u)) return false;
-            if (n > 0 && n < 32 && (u & (1u << (n - 1u)))) {
-                u |= ~((1u << n) - 1u);
+        bool read_signed64(uint32_t n, int64_t& out) {
+            if (n == 0 || n > 33u || bits_left() < n) return false;
+            uint64_t u = 0;
+            if (n <= 32u) {
+                uint32_t lo = 0;
+                if (!read_bits(n, lo)) return false;
+                u = lo;
+            } else {
+                uint32_t hi = 0, lo = 0;
+                if (!read_bits(1, hi) || !read_bits(32, lo)) return false;
+                u = (static_cast<uint64_t>(hi) << 32) | lo;
             }
-            out = static_cast<int32_t>(u);
+            if (u & (uint64_t{1} << (n - 1u))) {
+                u |= ~((uint64_t{1} << n) - 1u);
+            }
+            out = static_cast<int64_t>(u);
             return true;
         }
 
@@ -338,27 +468,29 @@ private:
         size_t         bit_pos_;
     };
 
-    bool decode_residual(BitReader& br, uint32_t block_size, uint32_t pred_order, std::vector<int32_t>& out) {
+    bool decode_residual(BitReader& br, uint32_t block_size, uint32_t pred_order, std::vector<int64_t>& out) {
         uint32_t method = 0, part_order = 0;
         if (!br.read_bits(2, method) || method > 1) return false;
         if (!br.read_bits(4, part_order)) return false;
         const uint32_t num_parts = 1u << part_order;
-        if (block_size < pred_order || (block_size % num_parts) != 0) return false;
+        const uint32_t part_samples = block_size >> part_order;
+        if (block_size < pred_order || (block_size % num_parts) != 0 || part_samples < pred_order)
+            return false;
         const uint32_t param_bits = (method == 0) ? 4u : 5u;
         const uint32_t esc_param = (method == 0) ? 15u : 31u;
 
         uint32_t idx = pred_order;
         for (uint32_t p = 0; p < num_parts; ++p) {
-            uint32_t n_samples = (block_size >> part_order) - (p == 0 ? pred_order : 0);
+            uint32_t n_samples = part_samples - (p == 0 ? pred_order : 0);
             uint32_t param = 0;
             if (!br.read_bits(param_bits, param)) return false;
             if (param == esc_param) {
                 uint32_t raw_bits = 0;
                 if (!br.read_bits(5, raw_bits)) return false;
-                if (raw_bits > 32u) return false;
+                if (raw_bits > 33u) return false;
                 for (uint32_t i = 0; i < n_samples; ++i) {
-                    int32_t v = 0;
-                    if (raw_bits > 0 && !br.read_signed(raw_bits, v)) return false;
+                    int64_t v = 0;
+                    if (raw_bits > 0 && !br.read_signed64(raw_bits, v)) return false;
                     out[idx++] = v;
                 }
             } else {
@@ -367,15 +499,15 @@ private:
                     uint32_t q = 0, r = 0;
                     if (!br.read_unary(q) || !br.read_bits(param, r)) return false;
                     if (param > 0u && q >= (1u << (32u - param))) return false;
-                    uint32_t u = (q << param) | r;
-                    out[idx++] = (u & 1u) ? -static_cast<int32_t>((u >> 1) + 1u) : static_cast<int32_t>(u >> 1);
+                    uint64_t u = (static_cast<uint64_t>(q) << param) | r;
+                    out[idx++] = (u & 1u) ? -static_cast<int64_t>((u >> 1) + 1u) : static_cast<int64_t>(u >> 1);
                 }
             }
         }
         return true;
     }
 
-    bool decode_subframe(BitReader& br, uint32_t block_size, uint32_t bps, std::vector<int32_t>& buf) {
+    bool decode_subframe(BitReader& br, uint32_t block_size, uint32_t bps, std::vector<int64_t>& buf) {
         uint32_t zero_bit = 0, stype = 0, wasted_flag = 0;
         if (!br.read_bits(1, zero_bit) || zero_bit != 0) return false;
         if (!br.read_bits(6, stype)) return false;
@@ -385,23 +517,23 @@ private:
             if (!br.read_unary(wasted)) return false;
             ++wasted;
         }
-        if (bps == 0 || bps > 32u || wasted >= bps) return false;
+        if (bps == 0 || bps > 33u || wasted >= bps) return false;
         const uint32_t eff_bps = bps - wasted;
         buf.assign(block_size, 0);
 
         if (stype == 0) { // CONSTANT
-            int32_t val = 0;
-            if (!br.read_signed(eff_bps, val)) return false;
+            int64_t val = 0;
+            if (!br.read_signed64(eff_bps, val)) return false;
             for (uint32_t i = 0; i < block_size; ++i) buf[i] = val;
         } else if (stype == 1) { // VERBATIM
             for (uint32_t i = 0; i < block_size; ++i) {
-                if (!br.read_signed(eff_bps, buf[i])) return false;
+                if (!br.read_signed64(eff_bps, buf[i])) return false;
             }
         } else if (stype >= 8 && stype <= 12) { // FIXED
             uint32_t order = stype - 8;
             if (order > block_size) return false;
             for (uint32_t i = 0; i < order; ++i) {
-                if (!br.read_signed(eff_bps, buf[i])) return false;
+                if (!br.read_signed64(eff_bps, buf[i])) return false;
             }
             if (!decode_residual(br, block_size, order, buf)) return false;
             for (uint32_t i = order; i < block_size; ++i) {
@@ -410,41 +542,43 @@ private:
                 else if (order == 2) pred = 2LL * buf[i - 1] - buf[i - 2];
                 else if (order == 3) pred = 3LL * buf[i - 1] - 3LL * buf[i - 2] + buf[i - 3];
                 else if (order == 4) pred = 4LL * buf[i - 1] - 6LL * buf[i - 2] + 4LL * buf[i - 3] - buf[i - 4];
-                buf[i] = static_cast<int32_t>(buf[i] + pred);
+                buf[i] = static_cast<int64_t>(static_cast<uint64_t>(buf[i]) + static_cast<uint64_t>(pred));
             }
         } else if (stype >= 32) { // LPC
             uint32_t order = (stype & 31u) + 1u;
             if (order > block_size) return false;
             for (uint32_t i = 0; i < order; ++i) {
-                if (!br.read_signed(eff_bps, buf[i])) return false;
+                if (!br.read_signed64(eff_bps, buf[i])) return false;
             }
             uint32_t prec = 0;
-            int32_t shift = 0;
+            int64_t shift64 = 0;
             if (!br.read_bits(4, prec) || prec == 15) return false;
             ++prec;
-            if (!br.read_signed(5, shift) || shift < 0 || shift >= 64) return false;
-            int32_t coeffs[32]{};
+            if (!br.read_signed64(5, shift64) || shift64 < 0 || shift64 >= 64) return false;
+            const uint32_t shift = static_cast<uint32_t>(shift64);
+            int64_t coeffs[32]{};
             for (uint32_t i = 0; i < order; ++i) {
-                if (!br.read_signed(prec, coeffs[i])) return false;
+                if (!br.read_signed64(prec, coeffs[i])) return false;
             }
             if (!decode_residual(br, block_size, order, buf)) return false;
             for (uint32_t i = order; i < block_size; ++i) {
                 int64_t sum = 0;
-                for (uint32_t j = 0; j < order; ++j) sum += static_cast<int64_t>(coeffs[j]) * buf[i - 1 - j];
-                buf[i] = static_cast<int32_t>(buf[i] + (sum >> shift));
+                for (uint32_t j = 0; j < order; ++j) sum += coeffs[j] * buf[i - 1 - j];
+                buf[i] = static_cast<int64_t>(static_cast<uint64_t>(buf[i]) + static_cast<uint64_t>(sum >> shift));
             }
         } else {
             return false;
         }
 
-        if (wasted > 0 && wasted < 32u) {
+        if (wasted > 0 && wasted < 33u) {
             for (uint32_t i = 0; i < block_size; ++i)
-                buf[i] = static_cast<int32_t>(static_cast<uint32_t>(buf[i]) << wasted);
+                buf[i] = static_cast<int64_t>(static_cast<uint64_t>(buf[i]) << wasted);
         }
         return true;
     }
 
-    bool decode_frame(BitReader& br, AudioFrame& out) {
+    bool decode_frame(BitReader& br, AudioFrame* out_f32, std::vector<int32_t>* out_s32,
+                      uint32_t& first_rate, uint32_t& first_ch, uint32_t* out_bps = nullptr) {
         uint32_t sync = 0, res0 = 0, blk_strat = 0;
         if (!br.read_bits(14, sync) || sync != 0x3FFEu) return false;
         if (!br.read_bits(1, res0) || res0 != 0) return false;
@@ -475,37 +609,40 @@ private:
         else if (sr_code == 13) { uint32_t v = 0; if (!br.read_bits(16, v)) return false; rate = v; }
         else if (sr_code == 14) { uint32_t v = 0; if (!br.read_bits(16, v)) return false; rate = v * 10u; }
         else if (sr_code == 15) return false;
+        if (rate == 0 || rate > 768000u) return false;
 
         static const uint32_t kBps[8] = {0, 8, 12, 0, 16, 20, 24, 32};
         uint32_t bps = (ss_code == 0) ? default_bps_ : kBps[ss_code];
-        if (bps == 0) return false;
+        if (bps == 0 || bps > 32u) return false;
 
         uint32_t channels = (ch_code <= 7) ? (ch_code + 1u) : ((ch_code <= 10) ? 2u : 0u);
         if (channels == 0) return false;
+        if (first_rate == 0) { first_rate = rate; first_ch = channels; }
+        else if (rate != first_rate || channels != first_ch) return false;
 
         uint32_t crc8 = 0;
         if (!br.read_bits(8, crc8)) return false;
         (void)crc8;
 
-        std::vector<int32_t> ch_buf[8];
+        std::vector<int64_t> ch_buf[8];
         for (uint32_t c = 0; c < channels; ++c) {
             uint32_t sub_bps = bps;
             if ((ch_code == 8 && c == 1) || (ch_code == 9 && c == 0) || (ch_code == 10 && c == 1))
-                ++sub_bps; // side channel requires +1 bit
+                ++sub_bps; // side channel requires +1 bit (up to 33 bits for 32-bit stereo FLAC)
             if (!decode_subframe(br, block_size, sub_bps, ch_buf[c])) return false;
         }
 
-        // Stereo decorrelation (RFC 9639 §9.1.4)
+        // Stereo decorrelation (RFC 9639 §9.1.4) in 64-bit to prevent signed overflow UB
         if (ch_code == 8) { // left-side
             for (uint32_t i = 0; i < block_size; ++i) ch_buf[1][i] = ch_buf[0][i] - ch_buf[1][i];
         } else if (ch_code == 9) { // right-side
             for (uint32_t i = 0; i < block_size; ++i) ch_buf[0][i] = ch_buf[0][i] + ch_buf[1][i];
         } else if (ch_code == 10) { // mid-side
             for (uint32_t i = 0; i < block_size; ++i) {
-                int64_t mid = static_cast<int64_t>(ch_buf[0][i]) * 2 + (ch_buf[1][i] & 1);
+                int64_t mid = ch_buf[0][i] * 2 + (ch_buf[1][i] & 1);
                 int64_t side = ch_buf[1][i];
-                ch_buf[0][i] = static_cast<int32_t>((mid + side) >> 1);
-                ch_buf[1][i] = static_cast<int32_t>((mid - side) >> 1);
+                ch_buf[0][i] = (mid + side) >> 1;
+                ch_buf[1][i] = (mid - side) >> 1;
             }
         }
 
@@ -514,15 +651,30 @@ private:
         if (!br.read_bits(16, crc16)) return false;
         (void)crc16;
 
-        out.sample_rate = rate;
-        out.channels = channels;
-        const float inv_scale = 1.0f / static_cast<float>(1ULL << (bps - 1u));
-        const size_t base = out.samples.size();
-        out.samples.resize(base + static_cast<size_t>(block_size) * channels);
-        for (uint32_t i = 0; i < block_size; ++i) {
-            for (uint32_t c = 0; c < channels; ++c) {
-                out.samples[base + static_cast<size_t>(i) * channels + c] =
-                    static_cast<float>(ch_buf[c][i]) * inv_scale;
+        if (out_bps) *out_bps = bps;
+        if (out_f32) {
+            out_f32->sample_rate = rate;
+            out_f32->channels = channels;
+            const double inv_scale = 1.0 / static_cast<double>(uint64_t{1} << (bps - 1u));
+            const size_t base = out_f32->samples.size();
+            out_f32->samples.resize(base + static_cast<size_t>(block_size) * channels);
+            for (uint32_t i = 0; i < block_size; ++i) {
+                for (uint32_t c = 0; c < channels; ++c) {
+                    out_f32->samples[base + static_cast<size_t>(i) * channels + c] =
+                        static_cast<float>(static_cast<double>(ch_buf[c][i]) * inv_scale);
+                }
+            }
+        }
+        if (out_s32) {
+            const uint32_t shift = 32u - bps;
+            const size_t base = out_s32->size();
+            out_s32->resize(base + static_cast<size_t>(block_size) * channels);
+            for (uint32_t i = 0; i < block_size; ++i) {
+                for (uint32_t c = 0; c < channels; ++c) {
+                    const int64_t clamped = std::clamp<int64_t>(ch_buf[c][i], INT32_MIN, INT32_MAX);
+                    (*out_s32)[base + static_cast<size_t>(i) * channels + c] =
+                        static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(clamped)) << shift);
+                }
             }
         }
         return true;
@@ -562,7 +714,8 @@ public:
         in_.resize(in_.size() + half_ * channels_);
         const uint64_t all = (taken_ * dst_ + src_ / 2) / src_;
         make(taken_ + half_, out, all);
-        start(src_, dst_, channels_);
+        taken_ = first_ = made_ = 0;
+        in_.clear();
     }
 
     static void convert(const AudioFrame& src, uint32_t dst_rate, uint32_t dst_channels, float gain, AudioFrame& dst) {
@@ -588,6 +741,28 @@ private:
     uint64_t taken_ = 0, first_ = 0, made_ = 0; // frames
 
     void map_channels(const float* f, uint32_t n, float gain, float* to) const {
+        if (channels_ == 2 && n >= 3) {
+            // Standard ITU-R BS.775 / surround -> stereo fold-down
+            constexpr float kSqrtHalf = 0.70710678f;
+            float l = f[0], r = f[1];
+            if (n == 3) { // L, R, C
+                l += f[2] * kSqrtHalf;
+                r += f[2] * kSqrtHalf;
+            } else if (n == 4) { // L, R, Ls, Rs
+                l += f[2] * kSqrtHalf;
+                r += f[3] * kSqrtHalf;
+            } else { // 5.1+ (L, R, C, LFE, Ls, Rs, ...)
+                l += f[2] * kSqrtHalf + f[4] * kSqrtHalf;
+                r += f[2] * kSqrtHalf + (n >= 6 ? f[5] : f[4]) * kSqrtHalf;
+                if (n >= 8) {
+                    l += f[6] * 0.5f;
+                    r += f[7] * 0.5f;
+                }
+            }
+            to[0] = l * gain;
+            to[1] = r * gain;
+            return;
+        }
         for (uint32_t c = 0; c < channels_; ++c) {
             float v = f[c < n ? c : 0];
             if (channels_ == 1 && n > 1) {
@@ -605,13 +780,14 @@ private:
     }
 
     void make_table() {
-        if (src_ == dst_ || !src_ || !dst_) {
+        if (src_ == dst_ || !src_ || !dst_ || src_ > 768000u || dst_ > 768000u) {
             half_ = 0;
+            table_.clear();
             return;
         }
         constexpr double kPi = 3.14159265358979323846, kBeta = 9.0;
-        const double scale = std::max(1.0, double(src_) / dst_), cut = 0.95 / scale;
-        half_ = static_cast<size_t>(std::ceil(kHalf * scale));
+        const double scale = std::min(32.0, std::max(1.0, double(src_) / dst_)), cut = 0.95 / scale;
+        half_ = std::min<size_t>(1024u, static_cast<size_t>(std::ceil(kHalf * scale)));
         table_.assign((kPhases + 1) * 2 * half_, 0.0f);
         for (size_t p = 0; p <= kPhases; ++p) {
             float* row = &table_[p * 2 * half_];

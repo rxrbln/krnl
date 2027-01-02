@@ -695,8 +695,12 @@ public:
 
     uint32_t read_ue() {
         unsigned zeros = 0;
-        while (pos_ < total_ && zeros < 31 && read(1) == 0) ++zeros;
+        while (pos_ < total_ && zeros < 30 && read(1) == 0) ++zeros;
         if (zeros == 0) return 0;
+        if (zeros >= 30) {
+            if (pos_ < total_) (void)read(1);
+            return 0;
+        }
         return ((1u << zeros) - 1u) + read(zeros);
     }
 

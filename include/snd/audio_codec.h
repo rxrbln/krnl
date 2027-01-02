@@ -18,6 +18,16 @@ inline constexpr uint32_t kKrnlAudioCodecAbiVersion = 1;
 enum KrnlAudioFlags : uint32_t {
     kKrnlAudioLossless    = 1u << 0,
     kKrnlAudioSynthesized = 1u << 1,
+    kKrnlAudioFloat       = 1u << 2, // native decode domain is float (F32/F64/AAC/Opus/MP3/Vorbis)
+};
+
+// Explicit sample format & byte-order flags for read_pcm / audio_read_pcm.
+enum KrnlPcmFlags : uint32_t {
+    kKrnlPcmHostEndian   = 0u,      // native CPU byte order
+    kKrnlPcmLittleEndian = 1u,      // little-endian wire bytes (matches /dev/snd/pcmC*D0p)
+    kKrnlPcmBigEndian    = 2u,      // big-endian wire bytes
+    kKrnlPcmEndianMask   = 3u,
+    kKrnlPcmFloat        = 1u << 2, // 32-bit IEEE 754 float (with requested endianness)
 };
 
 struct KrnlAudioInfo {
@@ -58,6 +68,10 @@ struct KrnlAudioCodecOps {
     bool   (*register_plugin)(const KrnlAudioDecoderPlugin* plugin);
     size_t (*scan_plugins)(const char* dir_path); // nullptr -> "/lib/audio"
     size_t (*list_codecs)(char* buf, size_t cap);
+    // Native bit-depth & explicit endianness PCM output (out_bits: 0=native, 8=U8, 16=S16, 24=S24_3, 32=S32/F32).
+    size_t (*read_pcm)(void* stream, void* dst, size_t max_frames,
+                       uint32_t out_rate, uint32_t out_ch,
+                       uint32_t out_bits, uint32_t pcm_flags);
 };
 
 extern "C" const KrnlAudioCodecOps* krnl_audio_codec_ops(void);

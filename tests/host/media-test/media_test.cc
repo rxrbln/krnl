@@ -1408,6 +1408,79 @@ void test_audio_codec_mux() {
         CHECK(std::strstr(lbuf, "video:mockvid(theora)") != nullptr);
         CHECK(std::strstr(lbuf, "image:mockimg(mki)") != nullptr);
     }
+
+    // 9. Bit-exact 24-bit & 32-bit native PCM + explicit LE/BE endianness + seek-after-EOF resampler reset
+    {
+        // 32-bit WAV (including low 8 bits that float32 cannot represent)
+        std::vector<uint8_t> wav32;
+        const int32_t samples32[4] = {0x12345678, -0x12345679, 0x7FFFFFFF, static_cast<int32_t>(0x80000001u)};
+        wav32.insert(wav32.end(), {'R','I','F','F'}); push_le32(wav32, 36 + 16);
+        wav32.insert(wav32.end(), {'W','A','V','E','f','m','t',' '}); push_le32(wav32, 16);
+        push_le16(wav32, 1); push_le16(wav32, 2); push_le32(wav32, 96000); push_le32(wav32, 96000 * 8);
+        push_le16(wav32, 8); push_le16(wav32, 32);
+        wav32.insert(wav32.end(), {'d','a','t','a'}); push_le32(wav32, 16);
+        for (int32_t v : samples32) push_le32(wav32, static_cast<uint32_t>(v));
+
+        KrnlAudioInfo winfo{};
+        void* s = mops->open_audio_mem(wav32.data(), wav32.size(), "wav", nullptr, &winfo);
+        CHECK(s != nullptr && winfo.bits_per_sample == 32 && winfo.sample_rate == 96000 && (winfo.flags & kKrnlAudioFloat) == 0);
+        if (s) {
+            uint8_t out_le[16]{}, out_be[16]{};
+            CHECK(mops->audio_read_pcm(s, out_le, 2, 96000, 2, 32, kKrnlPcmLittleEndian) == 2);
+            for (int i = 0; i < 4; ++i)
+                CHECK(static_cast<int32_t>(abi::rd_le32(out_le + i * 4)) == samples32[i]);
+            // Seek back to 0 and read as explicit big-endian 32-bit
+            CHECK(mops->audio_seek_us(s, 0));
+            CHECK(mops->audio_read_pcm(s, out_be, 2, 96000, 2, 32, kKrnlPcmBigEndian) == 2);
+            for (int i = 0; i < 4; ++i)
+                CHECK(static_cast<int32_t>(abi::rd_be32(out_be + i * 4)) == samples32[i]);
+            // Seek back to 0 and read as 24-bit packed LE
+            CHECK(mops->audio_seek_us(s, 0));
+            uint8_t out24[12]{};
+            CHECK(mops->audio_read_pcm(s, out24, 2, 96000, 2, 24, kKrnlPcmLittleEndian) == 2);
+            CHECK(out24[0] == 0x56 && out24[1] == 0x34 && out24[2] == 0x12);
+            mops->audio_close(s);
+        }
+
+        // Seek-after-EOF with resampling must reset resampler state cleanly
+        std::vector<uint8_t> au;
+        au.insert(au.end(), {'.', 's', 'n', 'd'});
+        push_be32(au, 24); push_be32(au, 2205 * 2); push_be32(au, 3); push_be32(au, 22050); push_be32(au, 1);
+        for (int i = 0; i < 2205; ++i) {
+            uint8_t b[2]; abi::wr_be16(b, static_cast<uint16_t>(8000));
+            au.insert(au.end(), b, b + 2);
+        }
+        void* rs = mops->open_audio_mem(au.data(), au.size(), "au", nullptr, nullptr);
+        CHECK(rs != nullptr);
+        if (rs) {
+            uint8_t tmp[512 * 4];
+            size_t pass1 = 0, pass2 = 0;
+            while (size_t got = mops->audio_read_pcm(rs, tmp, 512, 48000, 2, 16, kKrnlPcmLittleEndian)) pass1 += got;
+            CHECK(pass1 >= 4750 && pass1 <= 4850);
+            CHECK(mops->audio_seek_us(rs, 0));
+            while (size_t got = mops->audio_read_pcm(rs, tmp, 512, 48000, 2, 16, kKrnlPcmLittleEndian)) pass2 += got;
+            CHECK(pass2 == pass1);
+            mops->audio_close(rs);
+        }
+    }
+
+    // 10. Regression tests for security/crash fixes (AIFF SSND wrap, QOI truncation, Indeo4 codec_name)
+    {
+        // AIFF with ssnd_off = 0xFFFFFFFC must be rejected cleanly
+        std::vector<uint8_t> bad_aiff{'F','O','R','M', 0,0,0,46, 'A','I','F','F',
+                                      'C','O','M','M', 0,0,0,18, 0,1, 0,0,0,10, 0,16,
+                                      0x40,0x0E, 0xAC,0x44,0,0,0,0,0,0,
+                                      'S','S','N','D', 0,0,0,12, 0xFF,0xFF,0xFF,0xFC, 0,0,0,0, 0,0,0,0};
+        CHECK(mops->open_audio_mem(bad_aiff.data(), bad_aiff.size(), "aiff", nullptr, nullptr) == nullptr);
+
+        // Truncated QOI without end marker must fail
+        std::vector<uint8_t> bad_qoi{'q','o','i','f', 0,0,0,4, 0,0,0,4, 4, 0, 0,0,0,0,0,0,0,0};
+        KrnlDecodedImage bad_img{};
+        CHECK(!mops->decode_image(bad_qoi.data(), bad_qoi.size(), &bad_img));
+
+        CHECK(std::strcmp(media::codec_name(media::CodecId::Indeo4), "indeo4") == 0);
+        CHECK(std::strcmp(media::codec_name(media::CodecId::PcmF64BE), "pcm_f64be") == 0);
+    }
 }
 
 } // namespace

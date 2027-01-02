@@ -120,6 +120,10 @@ struct KrnlMediaOps {
     size_t (*audio_read_f32)(void* stream, float* dst, size_t max_frames);
     size_t (*audio_read_s16le)(void* stream, int16_t* dst, size_t max_frames,
                                uint32_t out_rate, uint32_t out_ch);
+    // Native bit-depth & explicit endianness PCM output (out_bits: 0=native, 8=U8, 16=S16, 24=S24_3, 32=S32/F32).
+    size_t (*audio_read_pcm)(void* stream, void* dst, size_t max_frames,
+                             uint32_t out_rate, uint32_t out_ch,
+                             uint32_t out_bits, uint32_t pcm_flags);
     bool   (*audio_seek_us)(void* stream, int64_t pts_us);
     void   (*audio_close)(void* stream);
 

@@ -31,7 +31,7 @@ inline constexpr uint8_t kZigZag[64] = {
 
 struct HuffTable {
     bool valid = false;
-    uint16_t maxcode[17]{};
+    uint32_t maxcode[17]{};
     int32_t  valptr[17]{};
     uint8_t  counts[17]{};
     uint8_t  symbols[256]{};
@@ -64,7 +64,7 @@ struct HuffTable {
                 ++code;
                 ++k;
             }
-            maxcode[len] = static_cast<uint16_t>(code);
+            maxcode[len] = code;
             code <<= 1;
         }
         valid = true;
@@ -384,7 +384,7 @@ inline bool decode_jpeg(const uint8_t* data, size_t len, ImageRgba& out) {
                         int s = br.decode_huff(dc_ht[cp.dc_ht]);
                         if (s < 0 || s > 11) return false;
                         cp.dc_pred += br.receive_extend(s);
-                        blk[0] = static_cast<int16_t>(cp.dc_pred << al);
+                        blk[0] = static_cast<int16_t>(static_cast<uint32_t>(cp.dc_pred) << al);
                     } else {
                         blk[0] = static_cast<int16_t>(blk[0] | (br.get_bits(1) << al));
                     }
@@ -405,7 +405,7 @@ inline bool decode_jpeg(const uint8_t* data, size_t len, ImageRgba& out) {
                         }
                         k += r;
                         if (k > se) break;
-                        blk[kZigZag[k]] = static_cast<int16_t>(br.receive_extend(sz) << al);
+                        blk[kZigZag[k]] = static_cast<int16_t>(static_cast<uint32_t>(br.receive_extend(sz)) << al);
                         ++k;
                     }
                 } else {
@@ -451,7 +451,7 @@ inline bool decode_jpeg(const uint8_t* data, size_t len, ImageRgba& out) {
                 return true;
             };
 
-            if (ns == 1 && progressive) {
+            if (ns == 1 && (progressive || ncomp > 1)) {
                 Component& cp = comp[scan_c[0]];
                 int bw = (width * cp.h_samp + max_h * 8 - 1) / (max_h * 8);
                 int bh = (height * cp.v_samp + max_v * 8 - 1) / (max_v * 8);
@@ -483,7 +483,7 @@ inline bool decode_jpeg(const uint8_t* data, size_t len, ImageRgba& out) {
 
             pos = br.pos;
             saw_sos = true;
-            if (!progressive) break;
+            if (!progressive && ns == ncomp) break;
         }
     }
 

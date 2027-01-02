@@ -30,26 +30,43 @@ public:
     // Returns 0 on EOF.
     virtual size_t read_f32(float* dst, size_t max_frames) = 0;
 
-    // Decodes up to `max_frames` interleaved 16-bit PCM frames, seamlessly resampling/mixing to
-    // (out_rate, out_ch) when non-zero and differing from the native stream format. Returns 0 on EOF.
+    // Optional bit-exact MSB-aligned int32_t decode in native rate & channels (preserves full 24/32-bit PCM/FLAC).
+    // Returns 0 if not supported or on EOF.
+    virtual size_t read_s32(int32_t* dst, size_t max_frames) {
+        (void)dst;
+        (void)max_frames;
+        return 0;
+    }
+
+    // Decodes up to `max_frames` interleaved PCM frames at native or requested (out_rate, out_ch, out_bits)
+    // and explicit byte order (`pcm_flags` from KrnlPcmFlags).
+    // Supported out_bits: 0 (stream native), 8 (unsigned 8-bit), 16 (signed 16-bit), 24 (packed 3-byte signed),
+    // 32 (signed 32-bit or IEEE float32 when kKrnlPcmFloat is set). Returns 0 on EOF.
+    size_t read_pcm(void* dst, size_t max_frames, uint32_t out_rate = 0, uint32_t out_ch = 0,
+                    uint32_t out_bits = 0, uint32_t pcm_flags = kKrnlPcmHostEndian);
+
+    // Convenience: interleaved host-endian int16_t samples (resampling/mixing when out_rate/out_ch differ).
     size_t read_s16le(int16_t* dst, size_t max_frames, uint32_t out_rate = 0, uint32_t out_ch = 0);
 
-    virtual bool seek_us(int64_t pts_us) {
+    bool seek_us(int64_t pts_us);
+
+protected:
+    virtual bool seek_stream_us(int64_t pts_us) {
         (void)pts_us;
         return false;
     }
 
-protected:
     KrnlAudioInfo info_{};
 
 private:
-    AudioResampler     resampler_{};
-    uint32_t           resamp_rate_ = 0;
-    uint32_t           resamp_ch_ = 0;
-    bool               resamp_eof_ = false;
-    std::vector<float> resamp_fifo_{};
-    size_t             resamp_pos_ = 0;
-    std::vector<float> scratch_f32_{};
+    AudioResampler       resampler_{};
+    uint32_t             resamp_rate_ = 0;
+    uint32_t             resamp_ch_ = 0;
+    bool                 resamp_eof_ = false;
+    std::vector<float>   resamp_fifo_{};
+    size_t               resamp_pos_ = 0;
+    std::vector<float>   scratch_f32_{};
+    std::vector<int32_t> scratch_s32_{};
 };
 
 // Unified A/V container + audio + video session returned by MediaCodecMux::open_media_*().
@@ -62,8 +79,10 @@ public:
     bool has_video() const { return info_.has_video != 0; }
     bool is_hw_video() const { return info_.video.hw_accelerated != 0; }
 
-    // Decodes the next audio or video frame. Returns kKrnlMediaStepAudio, kKrnlMediaStepVideo, or kKrnlMediaStepEof.
-    uint32_t step(AudioFrame* out_audio, VideoFrame* out_video);
+    // Decodes the next audio or video frame (draining buffered/reordered video frames at EOF).
+    // Returns kKrnlMediaStepAudio, kKrnlMediaStepVideo, or kKrnlMediaStepEof.
+    uint32_t step(AudioFrame* out_audio, VideoFrame* out_video,
+                  bool want_audio = true, bool want_video = true);
     bool     seek_us(int64_t pts_us);
 
     const AudioFrame& last_audio() const { return last_audio_; }
@@ -76,6 +95,7 @@ private:
     std::unique_ptr<VideoDecoder> video_dec_;
     int                           audio_idx_ = -1;
     int                           video_idx_ = -1;
+    bool                          demux_eof_ = false;
     KrnlMediaInfo                 info_{};
     AudioFrame                    last_audio_{};
     VideoFrame                    last_video_{};

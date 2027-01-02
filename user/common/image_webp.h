@@ -470,7 +470,8 @@ inline bool decode_vp8l_chunk(const uint8_t* data, size_t len, ImageRgba& out) {
     int h = static_cast<int>(br.read(14)) + 1;
     (void)br.read(1); // alpha_is_used
     if (br.read(3) != 0 || br.err) return false;
-    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > 64ULL * 1024u * 1024u)
+        return false;
 
     std::vector<uint32_t> argb;
     if (!decode_vp8l_image(br, w, h, true, argb)) return false;
@@ -1523,7 +1524,9 @@ inline bool decode_vp8_chunk(const uint8_t* data, size_t len, ImageRgba& out) {
     if (data[3] != 0x9D || data[4] != 0x01 || data[5] != 0x2A) return false;
     int width  = static_cast<int>(abi::rd_le16(data + 6) & 0x3FFFu);
     int height = static_cast<int>(abi::rd_le16(data + 8) & 0x3FFFu);
-    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384 ||
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > 64ULL * 1024u * 1024u)
+        return false;
     if (10u + first_part_size > len) return false;
 
     BoolDecoder bd0;

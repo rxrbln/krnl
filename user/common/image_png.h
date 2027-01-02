@@ -425,13 +425,13 @@ inline bool decode_apng_frames(const uint8_t* data, size_t len,
             if (idat_is_frame0 && raw_frames.size() == 1u) {
                 raw_frames[0].zdata.insert(raw_frames[0].zdata.end(), payload, payload + clen);
             }
-        } else if (std::memcmp(type, "fdAT", 4) == 0 && clen > 4) {
+        } else if (std::memcmp(type, "fdAT", 4) == 0 && clen >= 4) {
             uint32_t seq = abi::rd_be32(payload);
             if (seq != expected_seq) {
                 seq_ok = false;
             }
             ++expected_seq;
-            if (!raw_frames.empty() && !raw_frames.back().uses_idat) {
+            if (clen > 4 && !raw_frames.empty() && !raw_frames.back().uses_idat) {
                 raw_frames.back().zdata.insert(raw_frames.back().zdata.end(), payload + 4, payload + clen);
             }
         } else if (std::memcmp(type, "IEND", 4) == 0) {
@@ -544,7 +544,8 @@ inline bool decode_apng_frames(const uint8_t* data, size_t len,
 
 // Dependency-free PNG encoder (RFC 1950 zlib stored blocks + Sub filter; round-trips with every PNG decoder).
 inline bool encode_png_rgba(int w, int h, const uint8_t* rgba, std::vector<uint8_t>& out) {
-    if (w <= 0 || h <= 0 || !rgba) return false;
+    if (w <= 0 || h <= 0 || !rgba || static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > 64ULL * 1024u * 1024u)
+        return false;
     out.clear();
     static constexpr uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     out.insert(out.end(), kSig, kSig + 8);

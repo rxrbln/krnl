@@ -50,14 +50,18 @@ inline ContainerId detect_container(const uint8_t* data, size_t len) {
         (data[8] & 0x80u) == 0 && (data[9] & 0x80u) == 0) {
         has_id3 = true;
         off = 10u + ((static_cast<size_t>(data[6]) << 21) | (static_cast<size_t>(data[7]) << 14) |
-                     (static_cast<size_t>(data[8]) << 7) | static_cast<size_t>(data[9]));
+                     (static_cast<size_t>(data[8]) << 7) | static_cast<size_t>(data[9])) +
+              ((data[5] & 0x10u) ? 10u : 0u);
     }
+    if (off + 4 <= len && std::memcmp(data + off, "fLaC", 4) == 0)
+        return ContainerId::Flac;
     if (off + 7 <= len && data[off] == 0xFF && (data[off + 1] & 0xF6u) == 0xF0u) {
+        const size_t min_hdr = (data[off + 1] & 1u) ? 7u : 9u;
         const size_t flen = ((static_cast<size_t>(data[off + 3] & 0x03u) << 11) |
                              (static_cast<size_t>(data[off + 4]) << 3) |
                              static_cast<size_t>((data[off + 5] >> 5) & 0x07u));
         const uint8_t sr_idx = (data[off + 2] >> 2) & 0x0Fu;
-        if (flen >= 7 && sr_idx < 13 && off + flen <= len) return ContainerId::Adts;
+        if (flen >= min_hdr && sr_idx < 13 && flen <= len - off) return ContainerId::Adts;
     }
     if (has_id3 || (len >= 2 && data[0] == 0xFF && (data[1] & 0xE0u) == 0xE0u))
         return ContainerId::Mp3;
@@ -104,7 +108,7 @@ public:
     bool read_packet(Packet& out) override {
         if (cursor_ >= index_.size()) return false;
         const Entry& e = index_[cursor_++];
-        if (e.offset + e.size > size_) return false;
+        if (e.offset > size_ || e.size > size_ - e.offset) return false;
         out.stream_index = e.stream_index;
         out.pts_us = e.pts_us;
         out.dts_us = e.dts_us;
@@ -232,12 +236,15 @@ public:
                     else if (st.bits_per_sample == 64) st.codec = CodecId::PcmF64LE;
                 } else if (fmt_tag == 6) {
                     st.codec = CodecId::PcmAlaw;
+                    st.bits_per_sample = 8;
                 } else if (fmt_tag == 7) {
                     st.codec = CodecId::PcmMulaw;
+                    st.bits_per_sample = 8;
                 } else if (fmt_tag == 0x0011) {
                     st.codec = CodecId::AdpcmImaWav;
                 }
-                have_fmt = (st.codec != CodecId::Unknown && st.channels > 0 && st.sample_rate > 0);
+                have_fmt = (st.codec != CodecId::Unknown && st.channels > 0 && st.channels <= 32u &&
+                            st.sample_rate > 0 && st.sample_rate <= 768000u);
             } else if (std::memcmp(data + p, "data", 4) == 0) {
                 data_off_ = body;
                 data_len_ = avail;
@@ -246,8 +253,11 @@ public:
         }
         if (!have_fmt || data_len_ == 0) return false;
 
-        if (st.block_align == 0) {
-            st.block_align = st.channels * std::max<uint32_t>(1u, st.bits_per_sample / 8u);
+        const uint32_t min_align = st.channels * std::max<uint32_t>(1u, st.bits_per_sample / 8u);
+        if (st.codec == CodecId::AdpcmImaWav) {
+            if (st.channels > 2u || st.block_align <= 4u * st.channels) return false;
+        } else if (st.block_align < min_align) {
+            st.block_align = min_align;
         }
         st.time_base = {1, static_cast<int64_t>(st.sample_rate)};
         if (st.codec == CodecId::AdpcmImaWav && st.block_align > 4 * st.channels) {
@@ -305,13 +315,16 @@ public:
         if (streams_.empty()) return false;
         const auto& st = streams_[0];
         if (pts_us <= 0) { pos_ = 0; return true; }
+        const uint64_t secs = static_cast<uint64_t>(pts_us) / 1000000ULL;
+        const uint64_t rem = static_cast<uint64_t>(pts_us) % 1000000ULL;
+        const uint64_t target_samples = secs * st.sample_rate + (rem * st.sample_rate) / 1000000ULL;
         if (st.codec == CodecId::AdpcmImaWav && st.block_align > 4 * st.channels) {
             uint32_t spb = 1u + ((st.block_align - 4u * st.channels) * 2u) / st.channels;
-            uint64_t target_samples = static_cast<uint64_t>(pts_us) * st.sample_rate / 1000000ULL;
-            pos_ = std::min(data_len_, static_cast<size_t>((target_samples / spb) * st.block_align));
+            uint64_t bytes = (target_samples / spb) * st.block_align;
+            pos_ = (bytes >= data_len_) ? data_len_ : static_cast<size_t>(bytes);
         } else {
-            uint64_t target_frame = static_cast<uint64_t>(pts_us) * st.sample_rate / 1000000ULL;
-            pos_ = std::min(data_len_, static_cast<size_t>(target_frame * st.block_align));
+            uint64_t bytes = target_samples * st.block_align;
+            pos_ = (bytes >= data_len_) ? data_len_ : static_cast<size_t>(bytes);
         }
         return true;
     }
@@ -396,8 +409,14 @@ public:
             else if (etype == fourcc("mp4a")) td.info.codec = CodecId::Aac;
             else if (etype == fourcc("Opus")) td.info.codec = CodecId::Opus;
             else if (etype == fourcc("fLaC")) td.info.codec = CodecId::Flac;
-            else if (etype == fourcc("sowt")) { td.info.codec = CodecId::PcmS16LE; td.info.bits_per_sample = 16; }
-            else if (etype == fourcc("twos")) { td.info.codec = CodecId::PcmS16BE; td.info.bits_per_sample = 16; }
+            else if (etype == fourcc("sowt")) td.info.codec = CodecId::PcmS16LE;
+            else if (etype == fourcc("twos")) td.info.codec = CodecId::PcmS16BE;
+            else if (etype == fourcc("in24")) { td.info.codec = CodecId::PcmS24BE; td.info.bits_per_sample = 24; }
+            else if (etype == fourcc("in32")) { td.info.codec = CodecId::PcmS32BE; td.info.bits_per_sample = 32; }
+            else if (etype == fourcc("fl32")) { td.info.codec = CodecId::PcmF32BE; td.info.bits_per_sample = 32; }
+            else if (etype == fourcc("fl64")) { td.info.codec = CodecId::PcmF64BE; td.info.bits_per_sample = 64; }
+            else if (etype == fourcc("ulaw")) { td.info.codec = CodecId::PcmMulaw; td.info.bits_per_sample = 8; }
+            else if (etype == fourcc("alaw")) { td.info.codec = CodecId::PcmAlaw; td.info.bits_per_sample = 8; }
             else if (etype == fourcc("raw ")) { td.info.codec = CodecId::PcmU8; td.info.bits_per_sample = 8; }
             else if (etype == fourcc("mjpg") || etype == fourcc("jpeg")) td.info.codec = CodecId::Mjpeg;
 
@@ -418,6 +437,17 @@ public:
                 td.info.channels = abi::rd_be16(data + eb + 16);
                 if (td.info.bits_per_sample == 0) td.info.bits_per_sample = abi::rd_be16(data + eb + 18);
                 td.info.sample_rate = abi::rd_be32(data + eb + 24) >> 16;
+                if (etype == fourcc("sowt")) {
+                    if (td.info.bits_per_sample == 8) td.info.codec = CodecId::PcmS8;
+                    else if (td.info.bits_per_sample == 24) td.info.codec = CodecId::PcmS24LE;
+                    else if (td.info.bits_per_sample == 32) td.info.codec = CodecId::PcmS32LE;
+                    else { td.info.codec = CodecId::PcmS16LE; td.info.bits_per_sample = 16; }
+                } else if (etype == fourcc("twos")) {
+                    if (td.info.bits_per_sample == 8) td.info.codec = CodecId::PcmS8;
+                    else if (td.info.bits_per_sample == 24) td.info.codec = CodecId::PcmS24BE;
+                    else if (td.info.bits_per_sample == 32) td.info.codec = CodecId::PcmS32BE;
+                    else { td.info.codec = CodecId::PcmS16BE; td.info.bits_per_sample = 16; }
+                }
                 size_t cp = eb + 28;
                 if (audio_ver == 1 && eb + 44 <= ee) cp = eb + 44;
                 else if (audio_ver == 2 && eb + 64 <= ee) cp = eb + 64;
@@ -691,27 +721,30 @@ public:
                                     first_flags = abi::rd_be32(data + fp);
                                     fp += 4;
                                 }
-                                uint64_t cur_off = static_cast<uint64_t>(static_cast<int64_t>(base_data_off) + data_off);
+                                uint64_t cur_off = static_cast<uint64_t>(base_data_off + static_cast<uint64_t>(data_off));
                                 uint64_t dts = has_base_dts ? base_dts : trk->frag_dts;
                                 constexpr uint32_t kMaxTrunSamples = 1000000u;
                                 if (count > kMaxTrunSamples) count = kMaxTrunSamples;
+                                const size_t row_bytes = ((flags & 0x100u) ? 4u : 0u) + ((flags & 0x200u) ? 4u : 0u) +
+                                                         ((flags & 0x400u) ? 4u : 0u) + ((flags & 0x800u) ? 4u : 0u);
                                 for (uint32_t i = 0; i < count && index_.size() < 2000000u; ++i) {
+                                    if (row_bytes > te - fp) break;
                                     uint32_t sdur = def_dur;
                                     uint32_t ssz = def_sz;
                                     uint32_t sflg = (i == 0 && (flags & 0x004u)) ? first_flags : def_flags;
                                     int32_t cto = 0;
-                                    if ((flags & 0x100u) && fp + 4 <= te) { sdur = abi::rd_be32(data + fp); fp += 4; }
-                                    if ((flags & 0x200u) && fp + 4 <= te) { ssz = abi::rd_be32(data + fp); fp += 4; }
-                                    if ((flags & 0x400u) && fp + 4 <= te) { sflg = abi::rd_be32(data + fp); fp += 4; }
-                                    if ((flags & 0x800u) && fp + 4 <= te) { cto = static_cast<int32_t>(abi::rd_be32(data + fp)); fp += 4; }
+                                    if (flags & 0x100u) { sdur = abi::rd_be32(data + fp); fp += 4; }
+                                    if (flags & 0x200u) { ssz = abi::rd_be32(data + fp); fp += 4; }
+                                    if (flags & 0x400u) { sflg = abi::rd_be32(data + fp); fp += 4; }
+                                    if (flags & 0x800u) { cto = static_cast<int32_t>(abi::rd_be32(data + fp)); fp += 4; }
                                     if (cur_off <= size && ssz <= size - cur_off) {
                                         Entry en;
                                         en.stream_index = trk->info.index;
                                         en.offset = static_cast<size_t>(cur_off);
                                         en.size = ssz;
                                         en.dts_us = to_us(*trk, static_cast<int64_t>(dts));
-                                        en.pts_us = to_us(*trk, static_cast<int64_t>(dts) + cto);
-                                        en.duration_us = static_cast<int64_t>(sdur * 1000000ULL / trk->timescale);
+                                        en.pts_us = to_us(*trk, static_cast<int64_t>(dts) + static_cast<int64_t>(cto));
+                                        en.duration_us = Rational{1, static_cast<int64_t>(trk->timescale)}.to_us(static_cast<int64_t>(sdur));
                                         en.keyframe = (trk->info.type == MediaType::Audio) || ((sflg & 0x00010000u) == 0);
                                         index_.push_back(std::move(en));
                                     }
@@ -820,14 +853,14 @@ public:
             }
 
             size_t sync_ptr = 0;
+            size_t stsc_idx = 0;
             uint32_t sample_idx = 0;
+            const Rational tb{1, static_cast<int64_t>(td.timescale)};
             for (size_t ci = 0; ci < td.chunk_offsets.size() && sample_idx < td.sample_count; ++ci) {
                 uint32_t chunk_1 = static_cast<uint32_t>(ci + 1);
-                uint32_t spc = td.stsc[0].second;
-                for (size_t r = 0; r < td.stsc.size(); ++r) {
-                    if (td.stsc[r].first <= chunk_1) spc = td.stsc[r].second;
-                    else break;
-                }
+                while (stsc_idx + 1 < td.stsc.size() && td.stsc[stsc_idx + 1].first <= chunk_1)
+                    ++stsc_idx;
+                uint32_t spc = td.stsc[stsc_idx].second;
                 uint64_t off = td.chunk_offsets[ci];
                 for (uint32_t k = 0; k < spc && sample_idx < td.sample_count; ++k, ++sample_idx) {
                     uint32_t ssz = td.fixed_sample_size ? td.fixed_sample_size
@@ -844,13 +877,13 @@ public:
                         en.offset = static_cast<size_t>(off);
                         en.size = ssz;
                         en.dts_us = to_us(td, static_cast<int64_t>(dts[sample_idx]));
-                        en.pts_us = to_us(td, static_cast<int64_t>(dts[sample_idx]) + cto[sample_idx]);
-                        en.duration_us = static_cast<int64_t>(dur[sample_idx] * 1000000ULL / td.timescale);
+                        en.pts_us = to_us(td, static_cast<int64_t>(dts[sample_idx]) + static_cast<int64_t>(cto[sample_idx]));
+                        en.duration_us = tb.to_us(static_cast<int64_t>(dur[sample_idx]));
                         if (td.info.type == MediaType::Audio) {
                             const uint64_t length = coded_length(td, dur[sample_idx], dur[0], data + off, ssz);
                             const uint64_t coded_end = dts[sample_idx] + length;
                             if (coded_end > audio_end)
-                                en.trim_us = static_cast<int64_t>(std::min(length, coded_end - audio_end) * 1000000ULL / td.timescale);
+                                en.trim_us = tb.to_us(static_cast<int64_t>(std::min(length, coded_end - audio_end)));
                         }
                         en.keyframe = kf;
                         index_.push_back(std::move(en));
@@ -972,8 +1005,9 @@ public:
             auto it = track_to_stream.find(track_num);
             if (it == track_to_stream.end()) return;
             uint32_t sidx = it->second;
-            int64_t pts_ns = (static_cast<int64_t>(cluster_ts) + rel_ts) * static_cast<int64_t>(ts_scale_ns) - delay_ns[sidx];
-            int64_t pts_us = pts_ns / 1000LL;
+            const int64_t ts_ticks = static_cast<int64_t>(cluster_ts) + static_cast<int64_t>(rel_ts);
+            const Rational ns_tb{static_cast<int64_t>(ts_scale_ns), 1000000000LL};
+            int64_t pts_us = ns_tb.to_us(ts_ticks) - delay_ns[sidx] / 1000LL;
             bool kf = simple_block ? ((flags & 0x80u) != 0) : (streams_[sidx].type == MediaType::Audio);
 
             uint8_t lacing = (flags >> 1) & 0x03u;
@@ -994,7 +1028,8 @@ public:
                     for (uint32_t i = 0; i < num_frames; ++i) fsizes[i] = each;
                 } else if (lacing == 1) { // Xiph lacing
                     size_t sum = 0;
-                    for (uint32_t i = 0; i + 1 < num_frames && p < e; ++i) {
+                    for (uint32_t i = 0; i + 1 < num_frames; ++i) {
+                        if (p >= e) return;
                         size_t s = 0;
                         while (p < e) {
                             uint8_t b1 = data[p++];
@@ -1006,7 +1041,8 @@ public:
                         fsizes[i] = s;
                         sum += s;
                     }
-                    fsizes[num_frames - 1] = (sum <= e - p) ? (e - p - sum) : 0;
+                    if (sum > e - p) return;
+                    fsizes[num_frames - 1] = e - p - sum;
                 } else if (lacing == 3) { // EBML lacing
                     uint64_t first = 0;
                     if (!read_vint(p, e, first) || first > e - p) return;
@@ -1026,7 +1062,8 @@ public:
                         fsizes[i] = cur;
                         sum += cur;
                     }
-                    fsizes[num_frames - 1] = (sum <= e - p) ? (e - p - sum) : 0;
+                    if (sum > e - p) return;
+                    fsizes[num_frames - 1] = e - p - sum;
                 }
                 for (uint32_t i = 0; i < num_frames && p <= e && index_.size() < 2000000u; ++i) {
                     size_t sz = std::min(fsizes[i], e - p);
@@ -1045,6 +1082,11 @@ public:
             }
         };
 
+        auto elem_end = [](size_t p, size_t limit, uint64_t len, bool unk) -> size_t {
+            if (unk || len > static_cast<uint64_t>(limit - p)) return limit;
+            return p + static_cast<size_t>(len);
+        };
+
         auto parse_track_entry = [&](size_t b, size_t e) {
             StreamInfo st;
             st.index = static_cast<uint32_t>(streams_.size());
@@ -1055,7 +1097,7 @@ public:
             while (p < e) {
                 uint32_t id = 0; uint64_t len = 0; bool unk = false;
                 if (!read_id(p, e, id) || !read_vint(p, e, len, &unk)) break;
-                size_t ce = unk ? e : std::min(e, p + static_cast<size_t>(len));
+                size_t ce = elem_end(p, e, len, unk);
                 if (id == 0xD7) track_num = read_uint(p, ce - p);
                 else if (id == 0x83) {
                     uint64_t tt = read_uint(p, ce - p);
@@ -1073,7 +1115,7 @@ public:
                     while (vp < ce) {
                         uint32_t vid = 0; uint64_t vlen = 0;
                         if (!read_id(vp, ce, vid) || !read_vint(vp, ce, vlen)) break;
-                        size_t ve = std::min(ce, vp + static_cast<size_t>(vlen));
+                        size_t ve = elem_end(vp, ce, vlen, false);
                         if (vid == 0xB0) st.width = static_cast<uint32_t>(read_uint(vp, ve - vp));
                         else if (vid == 0xBA) st.height = static_cast<uint32_t>(read_uint(vp, ve - vp));
                         vp = ve;
@@ -1083,9 +1125,11 @@ public:
                     while (ap < ce) {
                         uint32_t aid = 0; uint64_t alen = 0;
                         if (!read_id(ap, ce, aid) || !read_vint(ap, ce, alen)) break;
-                        size_t ae = std::min(ce, ap + static_cast<size_t>(alen));
-                        if (aid == 0xB5) st.sample_rate = static_cast<uint32_t>(read_float(ap, ae - ap) + 0.5);
-                        else if (aid == 0x9F) st.channels = static_cast<uint32_t>(read_uint(ap, ae - ap));
+                        size_t ae = elem_end(ap, ce, alen, false);
+                        if (aid == 0xB5) {
+                            double sr = read_float(ap, ae - ap);
+                            if (sr > 0.0 && sr <= 768000.0) st.sample_rate = static_cast<uint32_t>(sr + 0.5);
+                        } else if (aid == 0x9F) st.channels = static_cast<uint32_t>(read_uint(ap, ae - ap));
                         else if (aid == 0x6264) st.bits_per_sample = static_cast<uint32_t>(read_uint(ap, ae - ap));
                         ap = ae;
                     }
@@ -1100,7 +1144,7 @@ public:
             else if (cid == "V_MJPEG") st.codec = CodecId::Mjpeg;
             else if (cid == "A_OPUS") st.codec = CodecId::Opus;
             else if (cid == "A_VORBIS") st.codec = CodecId::Vorbis;
-            else if (cid == "A_AAC") st.codec = CodecId::Aac;
+            else if (cid == "A_AAC" || cid.rfind("A_AAC/", 0) == 0) st.codec = CodecId::Aac;
             else if (cid == "A_FLAC") st.codec = CodecId::Flac;
             else if (cid == "A_MPEG/L3") st.codec = CodecId::Mp3;
             else if (cid == "A_PCM/INT/LIT") {
@@ -1108,8 +1152,13 @@ public:
                          : (st.bits_per_sample == 24) ? CodecId::PcmS24LE
                          : (st.bits_per_sample == 32) ? CodecId::PcmS32LE
                          : CodecId::PcmS16LE;
+            } else if (cid == "A_PCM/INT/BIG") {
+                st.codec = (st.bits_per_sample == 8) ? CodecId::PcmS8
+                         : (st.bits_per_sample == 24) ? CodecId::PcmS24BE
+                         : (st.bits_per_sample == 32) ? CodecId::PcmS32BE
+                         : CodecId::PcmS16BE;
             } else if (cid == "A_PCM/FLOAT/IEEE") {
-                st.codec = CodecId::PcmF32LE;
+                st.codec = (st.bits_per_sample == 64) ? CodecId::PcmF64LE : CodecId::PcmF32LE;
             }
             if (track_num > 0 && st.type != MediaType::Unknown) {
                 st.track_id = static_cast<uint32_t>(track_num);
@@ -1123,19 +1172,19 @@ public:
         while (pos < size) {
             uint32_t id = 0; uint64_t len = 0; bool unk = false;
             if (!read_id(pos, size, id) || !read_vint(pos, size, len, &unk)) break;
-            size_t end = unk ? size : std::min(size, pos + static_cast<size_t>(len));
+            size_t end = elem_end(pos, size, len, unk);
             if (id == 0x18538067) { // Segment
                 size_t sp = pos;
                 while (sp < end) {
                     uint32_t sid = 0; uint64_t slen = 0; bool sunk = false;
                     if (!read_id(sp, end, sid) || !read_vint(sp, end, slen, &sunk)) break;
-                    size_t send = sunk ? end : std::min(end, sp + static_cast<size_t>(slen));
+                    size_t send = elem_end(sp, end, slen, sunk);
                     if (sid == 0x1549A966) { // Info
                         size_t ip = sp;
                         while (ip < send) {
                             uint32_t iid = 0; uint64_t ilen = 0;
                             if (!read_id(ip, send, iid) || !read_vint(ip, send, ilen)) break;
-                            size_t iend = std::min(send, ip + static_cast<size_t>(ilen));
+                            size_t iend = elem_end(ip, send, ilen, false);
                             if (iid == 0x2AD7B1) ts_scale_ns = read_uint(ip, iend - ip);
                             else if (iid == 0x4489) seg_duration_ticks = read_float(ip, iend - ip);
                             ip = iend;
@@ -1145,7 +1194,7 @@ public:
                         while (tp < send) {
                             uint32_t tid = 0; uint64_t tlen = 0;
                             if (!read_id(tp, send, tid) || !read_vint(tp, send, tlen)) break;
-                            size_t tend = std::min(send, tp + static_cast<size_t>(tlen));
+                            size_t tend = elem_end(tp, send, tlen, false);
                             if (tid == 0xAE) parse_track_entry(tp, tend);
                             tp = tend;
                         }
@@ -1156,7 +1205,7 @@ public:
                             uint32_t cid = 0; uint64_t clen = 0; bool cunk = false;
                             if (!read_id(cp, send, cid) || !read_vint(cp, send, clen, &cunk)) break;
                             if (!cunk && clen > send - cp) break; // the rest of it has not arrived yet
-                            size_t cend = cunk ? send : std::min(send, cp + static_cast<size_t>(clen));
+                            size_t cend = elem_end(cp, send, clen, cunk);
                             if (cid == 0xE7) cluster_ts = read_uint(cp, cend - cp);
                             else if (cid == 0xA3) parse_block(cp, cend, cluster_ts, true);
                             else if (cid == 0xA0) { // BlockGroup
@@ -1166,7 +1215,7 @@ public:
                                 while (bp < cend) {
                                     uint32_t bid = 0; uint64_t blen = 0;
                                     if (!read_id(bp, cend, bid) || !read_vint(bp, cend, blen)) break;
-                                    size_t bend = std::min(cend, bp + static_cast<size_t>(blen));
+                                    size_t bend = elem_end(bp, cend, blen, false);
                                     if (bid == 0xA1) parse_block(bp, bend, cluster_ts, false);
                                     else if (bid == 0x75A2 && bend > bp) { // DiscardPadding, signed
                                         const unsigned unused = 64u - 8u * static_cast<unsigned>(std::min<size_t>(8, bend - bp));
@@ -1185,8 +1234,9 @@ public:
             pos = end;
         }
 
-        if (seg_duration_ticks > 0.0) {
-            duration_us_ = static_cast<int64_t>(seg_duration_ticks * static_cast<double>(ts_scale_ns) / 1000.0);
+        if (seg_duration_ticks > 0.0 && seg_duration_ticks < 1e15) {
+            const double dur_us = seg_duration_ticks * static_cast<double>(ts_scale_ns) / 1000.0;
+            if (dur_us > 0.0 && dur_us < 1e18) duration_us_ = static_cast<int64_t>(dur_us);
         }
         for (auto& st : streams_) st.duration_us = duration_us_;
         return !streams_.empty();
@@ -1284,15 +1334,18 @@ public:
                             st.extradata = pk;
                         }
                     } else {
-                        // Skip OpusTags/Vorbis comments header packets for audio data index
+                        // Skip OpusTags, Vorbis comment/setup, and Ogg FLAC metadata packets
+                        const bool is_flac_audio = (ls.cur_pkt.size() >= 2 && ls.cur_pkt[0] == 0xFF && (ls.cur_pkt[1] & 0xFCu) == 0xF8u);
                         bool is_meta = (st.codec == CodecId::Opus && ls.cur_pkt.size() >= 8 && std::memcmp(ls.cur_pkt.data(), "OpusTags", 8) == 0) ||
-                                       (st.codec == CodecId::Vorbis && !ls.cur_pkt.empty() && (ls.cur_pkt[0] == 3 || ls.cur_pkt[0] == 5));
+                                       (st.codec == CodecId::Vorbis && !ls.cur_pkt.empty() && (ls.cur_pkt[0] == 3 || ls.cur_pkt[0] == 5)) ||
+                                       (st.codec == CodecId::Flac && !is_flac_audio);
                         if (!is_meta) {
                             Entry en;
                             en.stream_index = ls.stream_index;
                             en.keyframe = (st.type == MediaType::Audio);
                             if (st.codec != CodecId::Opus && granule != ~uint64_t{0} && st.sample_rate > 0) {
-                                en.pts_us = static_cast<int64_t>(granule * 1000000ULL / st.sample_rate);
+                                const Rational tb{1, static_cast<int64_t>(st.sample_rate)};
+                                en.pts_us = tb.to_us(static_cast<int64_t>(granule));
                                 en.dts_us = en.pts_us;
                                 duration_us_ = std::max(duration_us_, en.pts_us);
                             }
@@ -1372,7 +1425,7 @@ public:
             uint32_t fsz = abi::rd_le32(data + p);
             uint64_t pts = abi::rd_le64(data + p + 4);
             p += 12;
-            if (p + fsz > size) break;
+            if (fsz > size - p) break;
             Entry en;
             en.stream_index = 0;
             en.offset = p;
@@ -1400,7 +1453,16 @@ public:
 
     bool open(const uint8_t* data, size_t size) override {
         reset_index(data, size);
-        if (!data || size < 42 || std::memcmp(data, "fLaC", 4) != 0) return false;
+        if (!data || size < 42) return false;
+        size_t p = 0;
+        if (size >= 10 && std::memcmp(data, "ID3", 3) == 0 &&
+            (data[6] & 0x80u) == 0 && (data[7] & 0x80u) == 0 &&
+            (data[8] & 0x80u) == 0 && (data[9] & 0x80u) == 0) {
+            p = 10u + ((static_cast<size_t>(data[6]) << 21) | (static_cast<size_t>(data[7]) << 14) |
+                       (static_cast<size_t>(data[8]) << 7) | static_cast<size_t>(data[9])) +
+                ((data[5] & 0x10u) ? 10u : 0u);
+        }
+        if (p + 42 > size || std::memcmp(data + p, "fLaC", 4) != 0) return false;
 
         StreamInfo st;
         st.index = 0;
@@ -1409,7 +1471,7 @@ public:
         uint64_t total_samples = 0;
         bool have_si = false;
 
-        size_t p = 4;
+        p += 4;
         while (p + 4 <= size) {
             uint8_t hdr = data[p];
             bool last = (hdr & 0x80u) != 0;
@@ -1621,6 +1683,7 @@ public:
         st.index = 0;
         st.type = MediaType::Audio;
         bool have_comm = false;
+        uint32_t comm_frames = 0;
         size_t p = 12;
         while (p + 8 <= size) {
             const uint32_t csz = abi::rd_be32(data + p + 4);
@@ -1630,6 +1693,7 @@ public:
 
             if (std::memcmp(data + p, "COMM", 4) == 0 && avail >= 18) {
                 st.channels = abi::rd_be16(data + body);
+                comm_frames = abi::rd_be32(data + body + 2);
                 st.bits_per_sample = abi::rd_be16(data + body + 6);
                 st.sample_rate = decode_ext80(data + body + 8);
                 uint32_t comp = 0x4E4F4E45u; // 'NONE'
@@ -1640,12 +1704,25 @@ public:
                     else if (st.bits_per_sample == 24) st.codec = CodecId::PcmS24BE;
                     else if (st.bits_per_sample == 32) st.codec = CodecId::PcmS32BE;
                 } else if (comp == 0x736F7774u) { // sowt (LE)
-                    if (st.bits_per_sample == 16) st.codec = CodecId::PcmS16LE;
+                    if (st.bits_per_sample == 8) st.codec = CodecId::PcmS8;
+                    else if (st.bits_per_sample == 16) st.codec = CodecId::PcmS16LE;
                     else if (st.bits_per_sample == 24) st.codec = CodecId::PcmS24LE;
                     else if (st.bits_per_sample == 32) st.codec = CodecId::PcmS32LE;
+                } else if (comp == 0x72617720u) { // raw  (unsigned 8-bit)
+                    st.codec = CodecId::PcmU8;
+                    st.bits_per_sample = 8;
+                } else if (comp == 0x696E3234u) { // in24
+                    st.codec = CodecId::PcmS24BE;
+                    st.bits_per_sample = 24;
+                } else if (comp == 0x696E3332u) { // in32
+                    st.codec = CodecId::PcmS32BE;
+                    st.bits_per_sample = 32;
                 } else if (comp == 0x666C3332u || comp == 0x464C3332u) { // fl32 / FL32
                     st.codec = CodecId::PcmF32BE;
                     st.bits_per_sample = 32;
+                } else if (comp == 0x666C3634u || comp == 0x464C3634u) { // fl64 / FL64
+                    st.codec = CodecId::PcmF64BE;
+                    st.bits_per_sample = 64;
                 } else if (comp == 0x756C6177u || comp == 0x554C4157u) { // ulaw / ULAW
                     st.codec = CodecId::PcmMulaw;
                     st.bits_per_sample = 8;
@@ -1653,18 +1730,24 @@ public:
                     st.codec = CodecId::PcmAlaw;
                     st.bits_per_sample = 8;
                 }
-                have_comm = (st.codec != CodecId::Unknown && st.channels > 0 && st.sample_rate > 0);
+                have_comm = (st.codec != CodecId::Unknown && st.channels > 0 && st.channels <= 32u &&
+                             st.sample_rate > 0 && st.sample_rate <= 768000u);
             } else if (std::memcmp(data + p, "SSND", 4) == 0 && avail >= 8) {
                 const uint32_t ssnd_off = abi::rd_be32(data + body);
-                if (8u + ssnd_off <= avail) {
-                    data_off_ = body + 8u + ssnd_off;
-                    data_len_ = avail - 8u - ssnd_off;
+                if (static_cast<size_t>(ssnd_off) <= avail - 8u) {
+                    data_off_ = body + 8u + static_cast<size_t>(ssnd_off);
+                    data_len_ = avail - 8u - static_cast<size_t>(ssnd_off);
                 }
             }
             p = body + avail + (avail & 1u);
         }
         if (!have_comm || data_len_ == 0) return false;
         st.block_align = st.channels * std::max<uint32_t>(1u, st.bits_per_sample / 8u);
+        if (comm_frames > 0) {
+            const uint64_t expected_bytes = static_cast<uint64_t>(comm_frames) * st.block_align;
+            if (expected_bytes > 0 && expected_bytes < data_len_)
+                data_len_ = static_cast<size_t>(expected_bytes);
+        }
         st.time_base = {1, static_cast<int64_t>(st.sample_rate)};
         duration_us_ = static_cast<int64_t>((data_len_ / st.block_align) * 1000000ULL / st.sample_rate);
         st.duration_us = duration_us_;
@@ -1696,18 +1779,22 @@ public:
         if (streams_.empty()) return false;
         if (pts_us <= 0) { pos_ = 0; return true; }
         const auto& st = streams_[0];
-        const uint64_t target = static_cast<uint64_t>(pts_us) * st.sample_rate / 1000000ULL;
-        pos_ = std::min(data_len_, static_cast<size_t>(target * st.block_align));
+        const uint64_t secs = static_cast<uint64_t>(pts_us) / 1000000ULL;
+        const uint64_t rem = static_cast<uint64_t>(pts_us) % 1000000ULL;
+        const uint64_t target = secs * st.sample_rate + (rem * st.sample_rate) / 1000000ULL;
+        const uint64_t bytes = target * st.block_align;
+        pos_ = (bytes >= data_len_) ? data_len_ : static_cast<size_t>(bytes);
         return true;
     }
 
 private:
     static uint32_t decode_ext80(const uint8_t b[10]) {
+        if (b[0] & 0x80u) return 0; // reject negative sample rate
         const int exp = (static_cast<int>(b[0] & 0x7Fu) << 8) | b[1];
         const uint64_t mant = abi::rd_be64(b + 2);
-        if (exp == 0 || mant == 0) return 0;
+        if (exp == 0 || exp == 0x7FFF || mant == 0) return 0;
         const int shift = 63 - (exp - 16383);
-        if (shift < 0 || shift >= 64) return 0;
+        if (shift < 32 || shift >= 64) return 0;
         return static_cast<uint32_t>(mant >> shift);
     }
 
@@ -1739,7 +1826,7 @@ public:
         const uint32_t enc = abi::rd_be32(data + 12);
         const uint32_t sr  = abi::rd_be32(data + 16);
         const uint32_t ch  = abi::rd_be32(data + 20);
-        if (off < 24 || off >= size || sr == 0 || ch == 0 || ch > 32) return false;
+        if (off < 24 || off >= size || sr == 0 || sr > 768000u || ch == 0 || ch > 32) return false;
 
         StreamInfo st;
         st.index = 0;
@@ -1753,6 +1840,7 @@ public:
         case 4:  st.codec = CodecId::PcmS24BE; st.bits_per_sample = 24; break;
         case 5:  st.codec = CodecId::PcmS32BE; st.bits_per_sample = 32; break;
         case 6:  st.codec = CodecId::PcmF32BE; st.bits_per_sample = 32; break;
+        case 7:  st.codec = CodecId::PcmF64BE; st.bits_per_sample = 64; break;
         case 27: st.codec = CodecId::PcmAlaw;  st.bits_per_sample = 8; break;
         default: return false;
         }
@@ -1791,8 +1879,11 @@ public:
         if (streams_.empty()) return false;
         if (pts_us <= 0) { pos_ = 0; return true; }
         const auto& st = streams_[0];
-        const uint64_t target = static_cast<uint64_t>(pts_us) * st.sample_rate / 1000000ULL;
-        pos_ = std::min(data_len_, static_cast<size_t>(target * st.block_align));
+        const uint64_t secs = static_cast<uint64_t>(pts_us) / 1000000ULL;
+        const uint64_t rem = static_cast<uint64_t>(pts_us) % 1000000ULL;
+        const uint64_t target = secs * st.sample_rate + (rem * st.sample_rate) / 1000000ULL;
+        const uint64_t bytes = target * st.block_align;
+        pos_ = (bytes >= data_len_) ? data_len_ : static_cast<size_t>(bytes);
         return true;
     }
 
@@ -1824,7 +1915,8 @@ public:
             (data[6] & 0x80u) == 0 && (data[7] & 0x80u) == 0 &&
             (data[8] & 0x80u) == 0 && (data[9] & 0x80u) == 0) {
             p = 10u + ((static_cast<size_t>(data[6]) << 21) | (static_cast<size_t>(data[7]) << 14) |
-                       (static_cast<size_t>(data[8]) << 7) | static_cast<size_t>(data[9]));
+                       (static_cast<size_t>(data[8]) << 7) | static_cast<size_t>(data[9])) +
+                ((data[5] & 0x10u) ? 10u : 0u);
         }
         StreamInfo st;
         st.index = 0;
@@ -1833,15 +1925,16 @@ public:
         int64_t sample_pos = 0;
         while (p + 7 <= size) {
             if (data[p] != 0xFF || (data[p + 1] & 0xF6u) != 0xF0u) break;
+            const size_t min_hdr = (data[p + 1] & 1u) ? 7u : 9u;
             const uint8_t sr_idx = (data[p + 2] >> 2) & 0x0Fu;
             const uint8_t ch_cfg = static_cast<uint8_t>(((data[p + 2] & 1u) << 2) | ((data[p + 3] >> 6) & 3u));
             const size_t flen = ((static_cast<size_t>(data[p + 3] & 0x03u) << 11) |
                                  (static_cast<size_t>(data[p + 4]) << 3) |
                                  static_cast<size_t>((data[p + 5] >> 5) & 0x07u));
-            if (sr_idx >= 13 || flen < 7 || p + flen > size) break;
+            if (sr_idx >= 13 || flen < min_hdr || flen > size - p) break;
             if (st.sample_rate == 0) {
                 st.sample_rate = kRates[sr_idx];
-                st.channels = ch_cfg ? ch_cfg : 2u;
+                st.channels = (ch_cfg == 7u) ? 8u : (ch_cfg ? ch_cfg : 2u);
                 st.time_base = {1, static_cast<int64_t>(st.sample_rate)};
             }
             const int64_t dur = (1024LL * 1000000LL) / st.sample_rate;

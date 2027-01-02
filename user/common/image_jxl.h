@@ -572,7 +572,10 @@ struct PrefixCode {
                     repeat_len = new_len;
                 }
                 int old_repeat = repeat;
-                if (repeat > 0) repeat = (repeat - 2) << extra_bits;
+                if (repeat > 0) {
+                    if (repeat - 2 > (1 << 24)) return false;
+                    repeat = static_cast<int>(static_cast<uint32_t>(repeat - 2) << extra_bits);
+                }
                 repeat += static_cast<int>(br.read_bits(extra_bits)) + 3;
                 int delta = repeat - old_repeat;
                 if (delta <= 0 || sym + static_cast<size_t>(delta) > alphabet_size) return false;
@@ -1212,7 +1215,7 @@ inline bool parse_size_header(BitReader& br, uint32_t& w, uint32_t& h) {
     }
     // Guard only against 32-bit/size_t overflow (no arbitrary static dimension cap)
     if (!br.ok() || w == 0u || h == 0u) return false;
-    if (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > (1ULL << 29)) return false;
+    if (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > 64ULL * 1024u * 1024u) return false;
     return true;
 }
 
@@ -1302,7 +1305,7 @@ inline bool parse_codestream_header(BitReader& br, CodestreamHeader& hdr) {
             } else if (ec.type == 2u) { // SpotColour (enum 2 in ISO 18181-1 Table 23)
                 float dummy = 0.0f;
                 for (int k = 0; k < 4; ++k) if (!br.read_f16(dummy)) return false;
-            } else if (ec.type == 3u) { // CFA (enum 3)
+            } else if (ec.type == 5u) { // CFA (ISO/IEC 18181-1 Table 23: enum 5)
                 (void)br.read_u32(1u, 0u, 0u, 2u, 3u, 4u, 19u, 8u);
             }
         }
@@ -2132,6 +2135,12 @@ struct ModImage {
             uint32_t c0 = tr.begin_c;
             uint32_t c1 = c0 + tr.num_c - 1u;
             if (tr.num_c == 0u || c1 >= ch.size()) return false;
+            for (uint32_t c = c0 + 1u; c <= c1; ++c) {
+                if (ch[c].w != ch[c0].w || ch[c].h != ch[c0].h) return false;
+            }
+            const uint64_t pal_entries = static_cast<uint64_t>(tr.nb_colors) + static_cast<uint64_t>(tr.nb_deltas);
+            if (pal_entries == 0u || pal_entries > (1ULL << 20) || pal_entries * tr.num_c > (16ULL << 20))
+                return false;
             size_t nb = tr.num_c;
             if (c0 >= nb_meta_channels) nb_meta_channels += 1u;
             else {
@@ -2141,7 +2150,7 @@ struct ModImage {
             ch.erase(ch.begin() + static_cast<ptrdiff_t>(c0 + 1u),
                      ch.begin() + static_cast<ptrdiff_t>(c1 + 1u));
             ModChannel pal;
-            pal.resize(tr.nb_colors + tr.nb_deltas, nb, -1, -1);
+            pal.resize(static_cast<size_t>(pal_entries), nb, -1, -1);
             ch.insert(ch.begin(), std::move(pal));
             return true;
         }
@@ -2508,11 +2517,13 @@ inline bool decode_modular_channel(BitReader& br, SymbolReader& sr,
                     int32_t vtl = (x && y) ? rrt[x - 1u] : vl;
                     int32_t vp = clamped_gradient(vl, vt, vtl);
                     if (po + 3u < nprops) {
-                        props[po + 0u] = v >= 0 ? v : -v;
+                        const int64_t av = v >= 0 ? static_cast<int64_t>(v) : -static_cast<int64_t>(v);
+                        props[po + 0u] = static_cast<int32_t>(std::min<int64_t>(av, INT32_MAX));
                         props[po + 1u] = v;
-                        int32_t d = v - vp;
-                        props[po + 2u] = d >= 0 ? d : -d;
-                        props[po + 3u] = d;
+                        const int64_t d64 = static_cast<int64_t>(v) - static_cast<int64_t>(vp);
+                        const int64_t ad = d64 >= 0 ? d64 : -d64;
+                        props[po + 2u] = static_cast<int32_t>(std::min<int64_t>(ad, INT32_MAX));
+                        props[po + 3u] = static_cast<int32_t>(std::clamp<int64_t>(d64, INT32_MIN, INT32_MAX));
                     }
                     po += 4u;
                 }
@@ -4680,6 +4691,8 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
         if (!global_code.read(lfg_br, (global_tree.size() + 1u) / 2u)) return false;
     }
 
+    if (nb_ec > 64u || static_cast<uint64_t>(fdim.xsize) * static_cast<uint64_t>(fdim.ysize) * (nb_mod_color + nb_ec) > 256ULL * 1024u * 1024u)
+        return false;
     ModImage mod_full;
     mod_full.init(fdim.xsize, fdim.ysize, static_cast<int>(meta.bits_per_sample), nb_mod_color + nb_ec);
     if (fh.color_transform == 2u && decode_mod_color) {
@@ -5255,6 +5268,7 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
                 float fac = dequant.dc_quant[c];
                 if (c == 2u) {
                     const ModChannel& chy = mod_full.ch[0];
+                    if (chy.data.size() < ch.w * ch.h) return false;
                     for (size_t i = 0u; i < ch.w * ch.h; ++i) {
                         color_planes[c][i] = static_cast<float>(ch.data[i] + chy.data[i]) * fac;
                     }
@@ -5282,6 +5296,8 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
     for (int c = 0; c < 3; ++c) {
         size_t cw = div_ceil(fdim.xsize, size_t{1} << fh.hshift[c]);
         size_t chh = div_ceil(fdim.ysize, size_t{1} << fh.vshift[c]);
+        if (plane_w[c] < cw || plane_h[c] < chh || color_planes[c].size() < plane_w[c] * plane_h[c])
+            return false;
         std::vector<float> cropped(cw * chh);
         for (size_t y = 0u; y < chh; ++y) {
             std::memcpy(cropped.data() + y * cw,

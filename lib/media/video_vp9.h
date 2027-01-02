@@ -57,7 +57,7 @@ public:
         if (n == 0 || n > 31) return 0;
         uint32_t v = read(n);
         uint32_t sign_mask = 1u << (n - 1u);
-        if (v & sign_mask) return static_cast<int32_t>(v) - static_cast<int32_t>(sign_mask << 1);
+        if (v & sign_mask) return static_cast<int32_t>(v | (~uint32_t{0} << n));
         return static_cast<int32_t>(v);
     }
 

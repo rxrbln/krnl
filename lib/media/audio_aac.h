@@ -1213,8 +1213,10 @@ private:
                         noise_energy += sftbl.decode(br);
                     }
                     st.sf[g][sfb] = noise_energy;
+                } else if (cb == 12) { // reserved codebook
+                    return false;
                 } else {
-                    cur_sf += sftbl.decode(br);
+                    cur_sf = std::clamp(cur_sf + sftbl.decode(br), -100, 256);
                     st.sf[g][sfb] = cur_sf;
                 }
             }
@@ -1274,6 +1276,7 @@ private:
                                     const int32_t sign = (q[d] < 0) ? -1 : 1;
                                     unsigned nbits = 4;
                                     while (nbits < 16 && br.read(1)) ++nbits;
+                                    if (nbits == 16 && br.read(1)) return false;
                                     const int32_t mag = static_cast<int32_t>((1u << nbits) + br.read(nbits));
                                     q[d] = sign * mag;
                                 }
@@ -1309,7 +1312,8 @@ private:
             for (uint8_t sfb = 0; sfb < st.max_sfb; ++sfb) {
                 const uint8_t cb = st.sfb_cb[g][sfb];
                 if (cb == 0 || cb > 11) continue;
-                const float gain = std::pow(2.0f, 0.25f * static_cast<float>(st.sf[g][sfb] - 160));
+                const int sf_clamped = std::clamp(st.sf[g][sfb], -100, 256);
+                const float gain = std::pow(2.0f, 0.25f * static_cast<float>(sf_clamped - 160));
                 const uint16_t b0 = st.sfb_tbl.offsets[sfb];
                 const uint16_t b1 = st.sfb_tbl.offsets[sfb + 1];
                 for (uint8_t w = 0; w < glen; ++w) {
@@ -1472,7 +1476,7 @@ private:
         const int tns_limit = std::min<int>(max_sfb, tns_max_bands);
 
         for (int w = 0; w < num_win; ++w) {
-            int bottom = static_cast<int>(st.sfb_tbl.num_sfb);
+            int bottom = tns_limit;
             const size_t woff = static_cast<size_t>(w) * win_stride;
             for (uint8_t f = 0; f < st.tns.n_filt[w]; ++f) {
                 const int top = bottom;

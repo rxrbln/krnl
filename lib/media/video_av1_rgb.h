@@ -141,9 +141,24 @@ inline void convert_to_rgba(const RgbSource& s, const RgbMatrix& m, uint8_t* out
                 const I32x4 lo = madd(a_lo, yu[c]) + madd(b_lo, v1[c]), hi = madd(a_hi, yu[c]) + madd(b_hi, v1[c]);
                 rgb[c] = vclip(narrow(lo >> RgbMatrix::kShift, hi >> RgbMatrix::kShift), zero, full);
             }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            alignas(16) int16_t r_arr[8], g_arr[8], b_arr[8];
+            store(r_arr, rgb[0]);
+            store(g_arr, rgb[1]);
+            store(b_arr, rgb[2]);
+            const int lim = std::min(8, w - x);
+            for (int i = 0; i < lim; ++i) {
+                uint8_t* dst = out + (x + i) * 4;
+                dst[0] = static_cast<uint8_t>(r_arr[i]);
+                dst[1] = static_cast<uint8_t>(g_arr[i]);
+                dst[2] = static_cast<uint8_t>(b_arr[i]);
+                dst[3] = 255u;
+            }
+#else
             const I16x8 rg = rgb[0] | (rgb[1] << 8), ba = rgb[2] | (full << 8);
             const I16x8 px[2] = {zip_lo(rg, ba), zip_hi(rg, ba)};
             std::memcpy(out + x * 4, px, static_cast<size_t>(std::min(8, w - x)) * 4);
+#endif
         }
     }
 }
