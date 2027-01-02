@@ -1,5 +1,5 @@
 // VirtIO-9P (9P2000.L) host filesystem client server
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/access.h"
@@ -68,10 +68,13 @@ struct VirtioP9Dma {
     uint8_t    pad1[3804];  // align used to 0x1000
     VringUsed  used;        // 0x1000..0x1083
     uint8_t    pad2[3964];  // align req to 0x2000
-    uint8_t    req[4096];   // 0x2000..0x2FFF
-    uint8_t    resp[4096];  // 0x3000..0x3FFF
 };
-static_assert(sizeof(VirtioP9Dma) == 16384);
+static_assert(sizeof(VirtioP9Dma) == 8192);
+
+// Leave room for the 9P I/O header in addition to a full 64 KiB payload.
+constexpr uint32_t kIoHeader = 24u; // Twrite header rounded up for alignment
+constexpr uint32_t kMessageSize = 64u * 1024u + kIoHeader;
+constexpr uint32_t kMinMessage = 160u; // fixed-size Rgetattr
 
 using enum abi::P9Type;
 
@@ -105,12 +108,24 @@ bool parse_hex_u32(const char* s, size_t* pos, uint32_t* out) {
     return true;
 }
 
+struct OpenFid {
+    bool used;
+    bool is_dir;
+    bool writable;
+    uint32_t p9_fid;
+    uint32_t limit;
+};
+
 struct VirtioP9Dev {
     abi::IoRing* ring;
     uintptr_t    cfg;
     uintptr_t    notify;
     VirtioP9Dma* dma;
     uint64_t     dma_pa;
+    uint8_t*     req;
+    uint8_t*     resp;
+    uint64_t     resp_pa;
+    uint32_t     msize;
     uint16_t     qsz;
     uint16_t     last_used;
     uint16_t     next_tag;
@@ -131,21 +146,21 @@ struct VirtioP9Dev {
     }
 
     bool rpc(uint8_t type, uint32_t req_len, uint8_t* out_type, uint32_t* out_len) {
-        if (!ready || req_len < 7u || req_len > sizeof(dma->req)) return false;
-        wr_le32(dma->req + 0, req_len);
-        dma->req[4] = type;
+        if (!ready || req_len < 7u || req_len > msize) return false;
+        wr_le32(req + 0, req_len);
+        req[4] = type;
         const uint16_t tag = (type == kP9Tversion) ? 0xFFFFu : next_tag++;
-        wr_le16(dma->req + 5, tag);
+        wr_le16(req + 5, tag);
 
         auto& d0 = dma->desc[0];
         auto& d1 = dma->desc[1];
-        d0.addr  = abi::cpu_to_le64(dma_pa + 0x2000ULL);
+        d0.addr  = abi::cpu_to_le64(dma_pa + sizeof(VirtioP9Dma));
         d0.len   = abi::cpu_to_le32(req_len);
         d0.flags = abi::cpu_to_le16(kVringDescFNext);
         d0.next  = abi::cpu_to_le16(1u);
 
-        d1.addr  = abi::cpu_to_le64(dma_pa + 0x3000ULL);
-        d1.len   = abi::cpu_to_le32(sizeof(dma->resp));
+        d1.addr  = abi::cpu_to_le64(resp_pa);
+        d1.len   = abi::cpu_to_le32(msize);
         d1.flags = abi::cpu_to_le16(kVringDescFWrite);
         d1.next  = 0;
 
@@ -167,17 +182,17 @@ struct VirtioP9Dev {
         }
         ++last_used;
         p9_mb();
-        const uint32_t rlen = rd_le32(dma->resp + 0);
-        const uint8_t  rty  = dma->resp[4];
-        if (rlen < 7u || rlen > sizeof(dma->resp) || rd_le16(dma->resp + 5) != tag) return false;
+        const uint32_t rlen = rd_le32(resp + 0);
+        const uint8_t  rty  = resp[4];
+        if (rlen < 7u || rlen > msize || rd_le16(resp + 5) != tag) return false;
         *out_type = rty;
         *out_len  = rlen;
-        error = rty == kP9Rlerror && rlen >= 11u ? rd_le32(dma->resp + 7) : 0;
+        error = rty == kP9Rlerror && rlen >= 11u ? rd_le32(resp + 7) : 0;
         return (rty == static_cast<uint8_t>(type + 1u));
     }
 
     bool p9_clunk(uint32_t fid) {
-        wr_le32(dma->req + 7, fid);
+        wr_le32(req + 7, fid);
         uint8_t rt = 0; uint32_t rl = 0;
         return rpc(kP9Tclunk, 11u, &rt, &rl);
     }
@@ -186,19 +201,19 @@ struct VirtioP9Dev {
         while (rlen > 0 && rel[0] == '/') { ++rel; --rlen; }
         while (rlen > 0 && rel[rlen - 1] == '/') --rlen;
         auto walk_hop = [&](uint32_t from_fid, uint32_t to_fid, const char* const* segs, const size_t* slens, uint16_t nsegs) -> bool {
-            wr_le32(dma->req + 7, from_fid);
-            wr_le32(dma->req + 11, to_fid);
-            wr_le16(dma->req + 15, nsegs);
+            wr_le32(req + 7, from_fid);
+            wr_le32(req + 11, to_fid);
+            wr_le16(req + 15, nsegs);
             uint32_t off = 17u;
             for (uint16_t i = 0; i < nsegs; ++i) {
-                if (off + 2u + slens[i] > sizeof(dma->req)) return false;
-                wr_le16(dma->req + off, static_cast<uint16_t>(slens[i]));
+                if (off + 2u + slens[i] > msize) return false;
+                wr_le16(req + off, static_cast<uint16_t>(slens[i]));
                 off += 2u;
-                for (size_t k = 0; k < slens[i]; ++k) dma->req[off++] = static_cast<uint8_t>(segs[i][k]);
+                for (size_t k = 0; k < slens[i]; ++k) req[off++] = static_cast<uint8_t>(segs[i][k]);
             }
             uint8_t rt = 0; uint32_t rl = 0;
             if (!rpc(kP9Twalk, off, &rt, &rl) || rl < 9u) return false;
-            return rd_le16(dma->resp + 7) == nsegs;
+            return rd_le16(resp + 7) == nsegs;
         };
         if (rlen == 0 || (rlen == 1 && rel[0] == '.')) {
             return walk_hop(base_fid, new_fid, nullptr, nullptr, 0u);
@@ -233,18 +248,18 @@ struct VirtioP9Dev {
 
     bool p9_set_size(uint32_t fid, uint64_t size) {
         constexpr uint32_t kLen = 67u; // fid[4] valid[4] mode[4] uid[4] gid[4] size[8] and four times
-        for (uint32_t i = 7; i < kLen; ++i) dma->req[i] = 0;
-        wr_le32(dma->req + 7, fid);
-        wr_le32(dma->req + 11, 1u << 3); // the size only
-        wr_le64(dma->req + 27, size);
+        for (uint32_t i = 7; i < kLen; ++i) req[i] = 0;
+        wr_le32(req + 7, fid);
+        wr_le32(req + 11, 1u << 3); // the size only
+        wr_le64(req + 27, size);
         uint8_t rt = 0; uint32_t rl = 0;
         return rpc(kP9Tsetattr, kLen, &rt, &rl);
     }
 
     bool p9_getattr(uint32_t fid, uint32_t* mode_out, uint64_t* size_out, uint64_t* blocks_out,
                     uint32_t* uid_out = nullptr, uint32_t* gid_out = nullptr) {
-        wr_le32(dma->req + 7, fid);
-        wr_le64(dma->req + 11, 0x3FFULL); // basic mask
+        wr_le32(req + 7, fid);
+        wr_le64(req + 11, 0x3FFULL); // basic mask
         uint8_t rt = 0; uint32_t rl = 0;
         if (!rpc(kP9Tgetattr, 19u, &rt, &rl) || rl < 7u + 8u + 13u + 4u + 4u + 4u + 8u + 8u + 8u + 8u + 8u) {
             return false;
@@ -252,118 +267,125 @@ struct VirtioP9Dev {
         // Rgetattr layout after 7B header:
         // valid[8] (7), qid[13] (15), mode[4] (28), uid[4] (32), gid[4] (36),
         // nlink[8] (40), rdev[8] (48), size[8] (56), blksize[8] (64), blocks[8] (72)
-        if (mode_out)   *mode_out   = rd_le32(dma->resp + 28);
-        if (uid_out)    *uid_out    = rd_le32(dma->resp + 32);
-        if (gid_out)    *gid_out    = rd_le32(dma->resp + 36);
-        if (size_out)   *size_out   = rd_le64(dma->resp + 56);
-        if (blocks_out) *blocks_out = rd_le64(dma->resp + 72);
+        if (mode_out)   *mode_out   = rd_le32(resp + 28);
+        if (uid_out)    *uid_out    = rd_le32(resp + 32);
+        if (gid_out)    *gid_out    = rd_le32(resp + 36);
+        if (size_out)   *size_out   = rd_le64(resp + 56);
+        if (blocks_out) *blocks_out = rd_le64(resp + 72);
         return true;
     }
 
-    bool p9_lopen(uint32_t fid, uint32_t flags) {
-        wr_le32(dma->req + 7, fid);
-        wr_le32(dma->req + 11, flags);
+    // Rlopen and Rlcreate carry a qid followed by iounit (zero means no extra limit).
+    bool open_rpc(uint8_t type, uint32_t len, uint32_t& limit) {
         uint8_t rt = 0; uint32_t rl = 0;
-        return rpc(kP9Tlopen, 15u, &rt, &rl);
+        if (!rpc(type, len, &rt, &rl) || rl < 24u) return false;
+        const uint32_t unit = rd_le32(resp + 20);
+        limit = msize - kIoHeader;
+        if (unit && unit < limit) limit = unit;
+        return true;
     }
 
-    bool p9_lcreate(uint32_t dir_fid, const char* name, size_t nlen, uint32_t flags, uint32_t mode) {
-        if (11u + 2u + nlen + 12u > sizeof(dma->req)) return false;
-        wr_le32(dma->req + 7, dir_fid);
-        wr_le16(dma->req + 11, static_cast<uint16_t>(nlen));
+    bool p9_lopen(uint32_t fid, uint32_t flags, uint32_t& limit) {
+        wr_le32(req + 7, fid);
+        wr_le32(req + 11, flags);
+        return open_rpc(kP9Tlopen, 15u, limit);
+    }
+
+    bool p9_lcreate(uint32_t dir_fid, const char* name, size_t nlen, uint32_t flags, uint32_t mode, uint32_t& limit) {
+        if (11u + 2u + nlen + 12u > msize) return false;
+        wr_le32(req + 7, dir_fid);
+        wr_le16(req + 11, static_cast<uint16_t>(nlen));
         uint32_t off = 13u;
-        for (size_t k = 0; k < nlen; ++k) dma->req[off++] = static_cast<uint8_t>(name[k]);
-        wr_le32(dma->req + off, flags); off += 4u;
-        wr_le32(dma->req + off, mode);  off += 4u;
-        wr_le32(dma->req + off, 0u);    off += 4u; // gid
-        uint8_t rt = 0; uint32_t rl = 0;
-        return rpc(kP9Tlcreate, off, &rt, &rl);
+        for (size_t k = 0; k < nlen; ++k) req[off++] = static_cast<uint8_t>(name[k]);
+        wr_le32(req + off, flags); off += 4u;
+        wr_le32(req + off, mode);  off += 4u;
+        wr_le32(req + off, 0u);    off += 4u; // gid
+        return open_rpc(kP9Tlcreate, off, limit);
     }
 
     bool p9_mkdir(uint32_t dir_fid, const char* name, size_t nlen, uint32_t mode) {
-        if (11u + 2u + nlen + 8u > sizeof(dma->req)) return false;
-        wr_le32(dma->req + 7, dir_fid);
-        wr_le16(dma->req + 11, static_cast<uint16_t>(nlen));
+        if (11u + 2u + nlen + 8u > msize) return false;
+        wr_le32(req + 7, dir_fid);
+        wr_le16(req + 11, static_cast<uint16_t>(nlen));
         uint32_t off = 13u;
-        for (size_t k = 0; k < nlen; ++k) dma->req[off++] = static_cast<uint8_t>(name[k]);
-        wr_le32(dma->req + off, mode); off += 4u;
-        wr_le32(dma->req + off, 0u);   off += 4u; // gid
+        for (size_t k = 0; k < nlen; ++k) req[off++] = static_cast<uint8_t>(name[k]);
+        wr_le32(req + off, mode); off += 4u;
+        wr_le32(req + off, 0u);   off += 4u; // gid
         uint8_t rt = 0; uint32_t rl = 0;
         return rpc(kP9Tmkdir, off, &rt, &rl);
     }
 
     bool p9_unlinkat(uint32_t dir_fid, const char* name, size_t nlen, uint32_t flags) {
-        if (11u + 2u + nlen + 4u > sizeof(dma->req)) return false;
-        wr_le32(dma->req + 7, dir_fid);
-        wr_le16(dma->req + 11, static_cast<uint16_t>(nlen));
+        if (11u + 2u + nlen + 4u > msize) return false;
+        wr_le32(req + 7, dir_fid);
+        wr_le16(req + 11, static_cast<uint16_t>(nlen));
         uint32_t off = 13u;
-        for (size_t k = 0; k < nlen; ++k) dma->req[off++] = static_cast<uint8_t>(name[k]);
-        wr_le32(dma->req + off, flags); off += 4u;
+        for (size_t k = 0; k < nlen; ++k) req[off++] = static_cast<uint8_t>(name[k]);
+        wr_le32(req + off, flags); off += 4u;
         uint8_t rt = 0; uint32_t rl = 0;
         return rpc(kP9Tunlinkat, off, &rt, &rl);
     }
 
     bool p9_renameat(uint32_t odf, const char* on, size_t ol, uint32_t ndf, const char* nn, size_t nl) {
-        if (7u + 4u + 2u + ol + 4u + 2u + nl > sizeof(dma->req)) return false;
+        if (7u + 4u + 2u + ol + 4u + 2u + nl > msize) return false;
         uint32_t off = 7u;
-        wr_le32(dma->req + off, odf); off += 4u;
-        wr_le16(dma->req + off, static_cast<uint16_t>(ol)); off += 2u;
-        for (size_t k = 0; k < ol; ++k) dma->req[off++] = static_cast<uint8_t>(on[k]);
-        wr_le32(dma->req + off, ndf); off += 4u;
-        wr_le16(dma->req + off, static_cast<uint16_t>(nl)); off += 2u;
-        for (size_t k = 0; k < nl; ++k) dma->req[off++] = static_cast<uint8_t>(nn[k]);
+        wr_le32(req + off, odf); off += 4u;
+        wr_le16(req + off, static_cast<uint16_t>(ol)); off += 2u;
+        for (size_t k = 0; k < ol; ++k) req[off++] = static_cast<uint8_t>(on[k]);
+        wr_le32(req + off, ndf); off += 4u;
+        wr_le16(req + off, static_cast<uint16_t>(nl)); off += 2u;
+        for (size_t k = 0; k < nl; ++k) req[off++] = static_cast<uint8_t>(nn[k]);
         uint8_t rt = 0; uint32_t rl = 0;
         return rpc(kP9Trenameat, off, &rt, &rl);
     }
 
-    int32_t p9_read(uint32_t fid, uint64_t foff, uint32_t count, char* dst) {
-        if (count > 3800u) count = 3800u;
-        wr_le32(dma->req + 7, fid);
-        wr_le64(dma->req + 11, foff);
-        wr_le32(dma->req + 19, count);
+    int32_t p9_read(const OpenFid& f, uint64_t foff, uint32_t count, char* dst) {
+        if (count > f.limit) count = f.limit;
+        wr_le32(req + 7, f.p9_fid);
+        wr_le64(req + 11, foff);
+        wr_le32(req + 19, count);
         uint8_t rt = 0; uint32_t rl = 0;
         if (!rpc(kP9Tread, 23u, &rt, &rl) || rl < 11u) return abi::kErrInval;
-        uint32_t got = rd_le32(dma->resp + 7);
+        uint32_t got = rd_le32(resp + 7);
         if (got > rl - 11u) got = rl - 11u;
         if (got > count) got = count;
-        if (dst) {
-            for (uint32_t i = 0; i < got; ++i) dst[i] = static_cast<char>(dma->resp[11u + i]);
-        }
+        if (dst) __builtin_memcpy(dst, resp + abi::kP9ReadHeader, got);
         return static_cast<int32_t>(got);
     }
 
-    int32_t p9_write(uint32_t fid, uint64_t foff, uint32_t count, const char* src) {
-        if (count > 3800u) count = 3800u;
-        wr_le32(dma->req + 7, fid);
-        wr_le64(dma->req + 11, foff);
-        wr_le32(dma->req + 19, count);
-        for (uint32_t i = 0; i < count; ++i) dma->req[23u + i] = static_cast<uint8_t>(src[i]);
+    int32_t p9_write(const OpenFid& f, uint64_t foff, uint32_t count, const char* src) {
+        if (count > f.limit) count = f.limit;
+        wr_le32(req + 7, f.p9_fid);
+        wr_le64(req + 11, foff);
+        wr_le32(req + 19, count);
+        __builtin_memcpy(req + abi::kP9WriteHeader, src, count);
         uint8_t rt = 0; uint32_t rl = 0;
         if (!rpc(kP9Twrite, 23u + count, &rt, &rl) || rl < 11u) return abi::kErrInval;
-        uint32_t wrote = rd_le32(dma->resp + 7);
+        uint32_t wrote = rd_le32(resp + 7);
         if (wrote > count) wrote = count;
         return static_cast<int32_t>(wrote);
     }
 
-    bool p9_readdir_list(uint32_t fid, usr::DirText& out) {
+    bool p9_readdir_list(const OpenFid& f, usr::DirText& out) {
         uint64_t cookie = 0;
         for (;;) {
-            wr_le32(dma->req + 7, fid);
-            wr_le64(dma->req + 11, cookie);
-            wr_le32(dma->req + 19, 3800u);
+            wr_le32(req + 7, f.p9_fid);
+            wr_le64(req + 11, cookie);
+            wr_le32(req + 19, f.limit);
             uint8_t rt = 0; uint32_t rl = 0;
             if (!rpc(kP9Treaddir, 23u, &rt, &rl) || rl < 11u) return false;
-            const uint32_t dlen = rd_le32(dma->resp + 7);
+            const uint32_t dlen = rd_le32(resp + 7);
             if (dlen == 0) return true;
             const uint64_t before = cookie;
             uint32_t off = 11u;
-            const uint32_t end = (11u + dlen <= rl) ? (11u + dlen) : rl;
+            if (dlen > rl - 11u) return false;
+            const uint32_t end = 11u + dlen;
             while (off + 24u <= end) {
-                const uint64_t next_off = rd_le64(dma->resp + off + 13);
-                const uint8_t  dtype    = dma->resp[off + 21];
-                const uint16_t nlen     = rd_le16(dma->resp + off + 22);
+                const uint64_t next_off = rd_le64(resp + off + 13);
+                const uint8_t  dtype    = resp[off + 21];
+                const uint16_t nlen     = rd_le16(resp + off + 22);
                 if (off + 24u + nlen > end) break;
-                const char* nm = reinterpret_cast<const char*>(dma->resp + off + 24u);
+                const char* nm = reinterpret_cast<const char*>(resp + off + 24u);
                 const bool is_dot = (nlen == 1 && nm[0] == '.') || (nlen == 2 && nm[0] == '.' && nm[1] == '.');
                 if (!is_dot) out.add(nm, nlen, dtype == 4u);
                 cookie = next_off;
@@ -413,7 +435,15 @@ struct VirtioP9Dev {
         if (usr::ring_call(r, dm) != 0 || pinfo.present == 0 || !pinfo.virtio.valid || abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) == 0) return false;
 
         usr::DmaMem mem;
-        if (!mem.alloc(r, sizeof(VirtioP9Dma))) return false;
+        // Keep the two buffers disjoint even when Rversion lowers msize.
+        msize = kMessageSize;
+        if (!mem.alloc(r, sizeof(VirtioP9Dma) + 2u * msize)) {
+            msize = 4096u;
+            if (!mem.alloc(r, sizeof(VirtioP9Dma) + 2u * msize)) return false;
+        }
+        req = reinterpret_cast<uint8_t*>(mem.va + sizeof(VirtioP9Dma));
+        resp = req + msize;
+        resp_pa = mem.pa + sizeof(VirtioP9Dma) + msize;
         dma = reinterpret_cast<VirtioP9Dma*>(mem.va);
         dma_pa = mem.pa;
 
@@ -452,23 +482,30 @@ struct VirtioP9Dev {
         next_tag = 1;
         ready = true;
 
-        // Tversion("9P2000.L", msize=4096)
-        wr_le32(dma->req + 7, 4096u);
+        // Tversion
+        wr_le32(req + 7, msize);
         static constexpr char kVer[] = "9P2000.L";
-        wr_le16(dma->req + 11, sizeof(kVer) - 1);
-        for (size_t k = 0; k < sizeof(kVer) - 1; ++k) dma->req[13 + k] = static_cast<uint8_t>(kVer[k]);
+        wr_le16(req + 11, sizeof(kVer) - 1);
+        for (size_t k = 0; k < sizeof(kVer) - 1; ++k) req[13 + k] = static_cast<uint8_t>(kVer[k]);
         uint8_t rt = 0; uint32_t rl = 0;
-        if (!rpc(kP9Tversion, 13u + sizeof(kVer) - 1, &rt, &rl)) { ready = false; return false; }
+        if (!rpc(kP9Tversion, 13u + sizeof(kVer) - 1, &rt, &rl) ||
+            rl != 13u + sizeof(kVer) - 1 || rd_le16(resp + 11) != sizeof(kVer) - 1 ||
+            __builtin_memcmp(resp + 13, kVer, sizeof(kVer) - 1) != 0 ||
+            rd_le32(resp + 7) < kMinMessage || rd_le32(resp + 7) > msize) {
+            ready = false;
+            return false;
+        }
+        msize = rd_le32(resp + 7);
 
         // Tattach(fid=1, afid=NOFID, uname="root", aname="", n_uname=0)
-        wr_le32(dma->req + 7, kP9RootFid);
-        wr_le32(dma->req + 11, 0xFFFFFFFFu);
+        wr_le32(req + 7, kP9RootFid);
+        wr_le32(req + 11, 0xFFFFFFFFu);
         static constexpr char kUser[] = "root";
-        wr_le16(dma->req + 15, sizeof(kUser) - 1);
-        for (size_t k = 0; k < sizeof(kUser) - 1; ++k) dma->req[17 + k] = static_cast<uint8_t>(kUser[k]);
+        wr_le16(req + 15, sizeof(kUser) - 1);
+        for (size_t k = 0; k < sizeof(kUser) - 1; ++k) req[17 + k] = static_cast<uint8_t>(kUser[k]);
         const uint32_t off = 17u + sizeof(kUser) - 1;
-        wr_le16(dma->req + off, 0u); // aname=""
-        wr_le32(dma->req + off + 2u, 0u); // n_uname=0
+        wr_le16(req + off, 0u); // aname=""
+        wr_le32(req + off + 2u, 0u); // n_uname=0
         if (!rpc(kP9Tattach, off + 6u, &rt, &rl)) { ready = false; return false; }
 
         return true;
@@ -495,13 +532,6 @@ bool split_parent(const char* rel, size_t rlen, const char** parent, size_t* ple
     *llen = rlen - slash - 1;
     return *llen > 0;
 }
-
-struct OpenFid {
-    bool used;
-    bool is_dir;
-    bool writable;
-    uint32_t p9_fid;
-};
 
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
@@ -592,7 +622,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else if ((msg.file_offset & abi::kOpenNoFollow) != 0u && (mode & 0xF000u) == 0xA000u) {
                             dev.p9_clunk(pfid);
                             reply_status = abi::kErrPerm;
-                        } else if (dev.p9_lopen(pfid, is_dir ? 0u : p9_flags)) {
+                        } else if (dev.p9_lopen(pfid, is_dir ? 0u : p9_flags, g_fids[slot].limit)) {
                             opened = true;
                         } else {
                             dev.p9_clunk(pfid);
@@ -603,7 +633,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t plen = 0, llen = 0;
                     if (split_parent(pdata, rlen, &par, &plen, &leaf, &llen) &&
                         dev.p9_walk(kP9RootFid, pfid, par, plen)) {
-                        if (dev.p9_lcreate(pfid, leaf, llen, p9_flags, abi::creation_mode(msg.file_offset, 0644u))) {
+                        if (dev.p9_lcreate(pfid, leaf, llen, p9_flags, abi::creation_mode(msg.file_offset, 0644u), g_fids[slot].limit)) {
                             opened = true;
                         } else {
                             dev.p9_clunk(pfid);
@@ -630,10 +660,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const OpenFid& f = g_fids[fid - 1];
                     if (f.is_dir) {
                         reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
-                            return dev.p9_readdir_list(f.p9_fid, out) ? abi::kErrOk : abi::kErrIo;
+                            return dev.p9_readdir_list(f, out) ? abi::kErrOk : abi::kErrIo;
                         });
                     } else {
-                        const int32_t n = dev.p9_read(f.p9_fid, msg.file_offset, msg.len,
+                        const int32_t n = dev.p9_read(f, msg.file_offset, msg.len,
                                                       dst ? (dst + msg.shm_offset) : nullptr);
                         if (n >= 0 && dst && static_cast<uint32_t>(n) < msg.len) {
                             dst[msg.shm_offset + static_cast<uint32_t>(n)] = '\0';
@@ -658,10 +688,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (wlen > sizeof(msg.data)) {
                     wlen = sizeof(msg.data);
                 }
-                const uint32_t p9_fid = g_fids[fid - 1].p9_fid;
+                const OpenFid& f = g_fids[fid - 1];
                 uint64_t at = msg.file_offset;
-                if ((msg.reserved & abi::kIpcFlagAppend) && !dev.p9_getattr(p9_fid, nullptr, &at, nullptr)) reply_status = abi::kErrIo;
-                else reply_status = dev.p9_write(p9_fid, at, static_cast<uint32_t>(wlen), src);
+                if ((msg.reserved & abi::kIpcFlagAppend) && !dev.p9_getattr(f.p9_fid, nullptr, &at, nullptr)) reply_status = abi::kErrIo;
+                else reply_status = dev.p9_write(f, at, static_cast<uint32_t>(wlen), src);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
             if (!g_fids.open(msg.fid)) reply_status = abi::kErrBadFd;
