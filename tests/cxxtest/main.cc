@@ -456,6 +456,13 @@ void test_newer_members() {
         CHECK(m.insert(std::move(put.node)).inserted && m.size() == 2 && m[3] == "one" && m.find(3)->second.data() == at); CHECK(!m.extract(9) && !m.insert(m.extract(9)).inserted);
         std::unordered_set<std::string> names{"a", "b"}; auto name = names.extract("a"); name.value() = "c"; CHECK(names.insert(std::move(name)).inserted && names.contains("c") && !names.contains("a") && names.size() == 2);
     }
+    {
+        struct Base { int b = 1; }; struct Self : Base, std::enable_shared_from_this<Self> { int n = 7; };
+        auto sp = std::make_shared<Self>(); const Self& c = *sp; static_assert(std::is_same_v<decltype(c.weak_from_this()), std::weak_ptr<const Self>> && !std::is_constructible_v<std::weak_ptr<Self>, std::weak_ptr<const Self>>);
+        auto seen = c.weak_from_this(); CHECK(seen.lock() == sp && seen.lock()->n == 7 && c.shared_from_this() == sp); CHECK(sp.use_count() == 1);
+        std::weak_ptr<Self> weak = sp, other = sp; std::weak_ptr<Base> base = weak, moved = std::move(other); CHECK(moved.use_count() == 1 && other.expired()); CHECK(base.lock()->b == 1); base.reset(); base = weak; CHECK(base.lock().get() == sp.get());
+        sp.reset(); std::weak_ptr<const Self> late = weak; CHECK(seen.expired() && base.expired() && moved.expired() && !late.lock());
+    }
     const std::string_view views[] = {"a", "bc"}; // strings are made of views, but views do not become strings
     const std::vector<std::string> strings(std::begin(views), std::end(views)); CHECK(strings.size() == 2 && strings[1] == "bc");
     std::bitset<70> b(5); b <<= 66; CHECK(b.count() == 2 && b[66] && b[68]); b >>= 65; CHECK(b == std::bitset<70>(10)); b = ~b; CHECK(b.count() == 68 && !b.all() && b.any()); b.set(); CHECK(b.all()); b <<= 69; CHECK(b.count() == 1 && b.test(69)); CHECK(std::bitset<5>("10110").to_string() == "10110" && std::bitset<5>("10110").to_ulong() == 22); CHECK((std::bitset<4>(3) ^ std::bitset<4>(6)) == std::bitset<4>(5));

@@ -578,6 +578,16 @@ template <class _Tp> class weak_ptr {
     weak_ptr(const shared_ptr<_Up>& __r) noexcept : __ptr_(__r.__ptr_), __ctrl_(__r.__ctrl_) {
         if (__ctrl_) __ctrl_->__weak_add_ref();
     }
+    // lock(): the object has to be there when its address is converted
+    template <class _Up, class = typename enable_if<is_convertible<_Up*, _Tp*>::value>::type>
+    weak_ptr(const weak_ptr<_Up>& __r) noexcept : __ptr_(__r.lock().get()), __ctrl_(__r.__ctrl_) {
+        if (__ctrl_) __ctrl_->__weak_add_ref();
+    }
+    template <class _Up, class = typename enable_if<is_convertible<_Up*, _Tp*>::value>::type>
+    weak_ptr(weak_ptr<_Up>&& __r) noexcept : __ptr_(__r.lock().get()), __ctrl_(__r.__ctrl_) {
+        __r.__ptr_ = nullptr;
+        __r.__ctrl_ = nullptr;
+    }
     weak_ptr(weak_ptr&& __r) noexcept : __ptr_(__r.__ptr_), __ctrl_(__r.__ctrl_) {
         __r.__ptr_ = nullptr;
         __r.__ctrl_ = nullptr;
@@ -587,6 +597,10 @@ template <class _Tp> class weak_ptr {
     }
 
     weak_ptr& operator=(const weak_ptr& __r) noexcept {
+        weak_ptr(__r).swap(*this);
+        return *this;
+    }
+    template <class _Up> weak_ptr& operator=(const weak_ptr<_Up>& __r) noexcept {
         weak_ptr(__r).swap(*this);
         return *this;
     }
@@ -632,8 +646,9 @@ template <class _Tp> class enable_shared_from_this {
 
   public:
     shared_ptr<_Tp> shared_from_this() { return shared_ptr<_Tp>(__weak_this_); }
-    shared_ptr<const _Tp> shared_from_this() const { return shared_ptr<const _Tp>(__weak_this_.lock()); }
+    shared_ptr<const _Tp> shared_from_this() const { return shared_ptr<const _Tp>(weak_ptr<const _Tp>(__weak_this_)); }
     weak_ptr<_Tp> weak_from_this() noexcept { return __weak_this_; }
+    weak_ptr<const _Tp> weak_from_this() const noexcept { return __weak_this_; }
 };
 
 template <class _Tp, class... _Args> shared_ptr<_Tp> make_shared(_Args&&... __args) {
