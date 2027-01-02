@@ -48,6 +48,12 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type __cap_;
     _Alloc __alloc_;
 
+    typedef basic_string_view<_CharT, _Traits> __view;
+    // What has a view but is no pointer, by its own type: exact before any conversion (string.overview)
+    template <class _Tp> using __if_view =
+        typename enable_if<is_convertible<const _Tp&, __view>::value && !is_convertible<const _Tp&, const _CharT*>::value>::type;
+    static __view __part(__view __sv, size_type __pos, size_type __count) { return __sv.substr(__pos, __count); }
+
     static _CharT* __empty_buf() noexcept {
         static _CharT __z = _CharT();
         return &__z;
@@ -109,9 +115,10 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
         assign(__il.begin(), __il.size());
     }
 
-    explicit basic_string(basic_string_view<_CharT, _Traits> __sv, const _Alloc& __a = _Alloc())
+    template <class _Tp, class = __if_view<_Tp>>
+    explicit basic_string(const _Tp& __t, const _Alloc& __a = _Alloc())
         : __data_(__empty_buf()), __size_(0), __cap_(0), __alloc_(__a) {
-        assign(__sv.data(), __sv.size());
+        assign(__t);
     }
 
     template <class _InputIt, class = typename enable_if<__detail::__is_input_iterator<_InputIt>::value>::type>
@@ -146,7 +153,7 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     basic_string& operator=(const _CharT* __s) { return assign(__s, _Traits::length(__s)); }
     basic_string& operator=(_CharT __ch) { return assign(1, __ch); }
     basic_string& operator=(initializer_list<_CharT> __il) { return assign(__il.begin(), __il.size()); }
-    basic_string& operator=(basic_string_view<_CharT, _Traits> __sv) { return assign(__sv.data(), __sv.size()); }
+    template <class _Tp, class = __if_view<_Tp>> basic_string& operator=(const _Tp& __t) { return assign(__t); }
 
     operator basic_string_view<_CharT, _Traits>() const noexcept {
         return basic_string_view<_CharT, _Traits>(__data_, __size_);
@@ -182,7 +189,11 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
         return *this;
     }
     basic_string& assign(const basic_string& __o) { return assign(__o.__data_, __o.__size_); }
-    basic_string& assign(basic_string_view<_CharT, _Traits> __sv) { return assign(__sv.data(), __sv.size()); }
+    template <class _Tp, class = __if_view<_Tp>> basic_string& assign(const _Tp& __t) {
+        const __view __sv = __t;
+        return assign(__sv.data(), __sv.size());
+    }
+    template <class _Tp, class = __if_view<_Tp>> basic_string& assign(const _Tp& __t, size_type __pos, size_type __count = npos) { return assign(__part(__t, __pos, __count)); }
 
     // Element access
     reference at(size_type __i) {
@@ -297,12 +308,11 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
         __data_[__size_] = _CharT();
         return *this;
     }
-    basic_string& append(basic_string_view<_CharT, _Traits> __sv) { return append(__sv.data(), __sv.size()); }
-    basic_string& append(basic_string_view<_CharT, _Traits> __sv, size_type __pos, size_type __count = npos) {
-        if (__pos > __sv.size()) __throw_out_of_range("basic_string::append");
-        size_type __rlen = (__count < __sv.size() - __pos) ? __count : (__sv.size() - __pos);
-        return append(__sv.data() + __pos, __rlen);
+    template <class _Tp, class = __if_view<_Tp>> basic_string& append(const _Tp& __t) {
+        const __view __sv = __t;
+        return append(__sv.data(), __sv.size());
     }
+    template <class _Tp, class = __if_view<_Tp>> basic_string& append(const _Tp& __t, size_type __pos, size_type __count = npos) { return append(__part(__t, __pos, __count)); }
     template <class _InputIt, class = typename enable_if<__detail::__is_input_iterator<_InputIt>::value>::type>
     basic_string& append(_InputIt __first, _InputIt __last) {
         basic_string __tmp(__first, __last);
@@ -315,7 +325,7 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
         push_back(__ch);
         return *this;
     }
-    basic_string& operator+=(basic_string_view<_CharT, _Traits> __sv) { return append(__sv); }
+    template <class _Tp, class = __if_view<_Tp>> basic_string& operator+=(const _Tp& __t) { return append(__t); }
 
     basic_string& insert(size_type __pos, const _CharT* __s, size_type __n) {
         if (__pos > __size_) __throw_out_of_range("basic_string::insert");
@@ -333,7 +343,11 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     }
     basic_string& insert(size_type __pos, const _CharT* __s) { return insert(__pos, __s, _Traits::length(__s)); }
     basic_string& insert(size_type __pos, const basic_string& __o) { return insert(__pos, __o.__data_, __o.__size_); }
-    basic_string& insert(size_type __pos, basic_string_view<_CharT, _Traits> __sv) { return insert(__pos, __sv.data(), __sv.size()); }
+    template <class _Tp, class = __if_view<_Tp>> basic_string& insert(size_type __pos, const _Tp& __t) {
+        const __view __sv = __t;
+        return insert(__pos, __sv.data(), __sv.size());
+    }
+    template <class _Tp, class = __if_view<_Tp>> basic_string& insert(size_type __pos, const _Tp& __t, size_type __from, size_type __count = npos) { return insert(__pos, __part(__t, __from, __count)); }
     basic_string& insert(size_type __pos, size_type __n, _CharT __ch) {
         if (__pos > __size_) __throw_out_of_range("basic_string::insert");
         if (__n == 0) return *this;
@@ -385,8 +399,12 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     basic_string& replace(size_type __pos, size_type __count, const basic_string& __o) {
         return replace(__pos, __count, __o.__data_, __o.__size_);
     }
-    basic_string& replace(size_type __pos, size_type __count, basic_string_view<_CharT, _Traits> __sv) {
+    template <class _Tp, class = __if_view<_Tp>> basic_string& replace(size_type __pos, size_type __count, const _Tp& __t) {
+        const __view __sv = __t;
         return replace(__pos, __count, __sv.data(), __sv.size());
+    }
+    template <class _Tp, class = __if_view<_Tp>> basic_string& replace(size_type __pos, size_type __count, const _Tp& __t, size_type __from, size_type __n = npos) {
+        return replace(__pos, __count, __part(__t, __from, __n));
     }
     basic_string& replace(size_type __pos, size_type __count, size_type __n, _CharT __ch) {
         return replace(__pos, __count, basic_string(__n, __ch));
@@ -428,7 +446,10 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type find(const basic_string& __o, size_type __pos = 0) const noexcept {
         return find(__o.__data_, __pos, __o.__size_);
     }
-    size_type find(basic_string_view<_CharT, _Traits> __sv, size_type __pos = 0) const noexcept { return find(__sv.data(), __pos, __sv.size()); }
+    template <class _Tp, class = __if_view<_Tp>> size_type find(const _Tp& __t, size_type __pos = 0) const noexcept {
+        const __view __sv = __t;
+        return find(__sv.data(), __pos, __sv.size());
+    }
     size_type find(_CharT __ch, size_type __pos = 0) const noexcept {
         if (__pos >= __size_) return npos;
         const _CharT* __p = _Traits::find(__data_ + __pos, __size_ - __pos, __ch);
@@ -449,7 +470,10 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type rfind(const basic_string& __o, size_type __pos = npos) const noexcept {
         return rfind(__o.__data_, __pos, __o.__size_);
     }
-    size_type rfind(basic_string_view<_CharT, _Traits> __sv, size_type __pos = npos) const noexcept { return rfind(__sv.data(), __pos, __sv.size()); }
+    template <class _Tp, class = __if_view<_Tp>> size_type rfind(const _Tp& __t, size_type __pos = npos) const noexcept {
+        const __view __sv = __t;
+        return rfind(__sv.data(), __pos, __sv.size());
+    }
     size_type rfind(_CharT __ch, size_type __pos = npos) const noexcept {
         if (__size_ == 0) return npos;
         size_type __i = (__pos < __size_) ? __pos : (__size_ - 1);
@@ -472,7 +496,10 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type find_first_of(const basic_string& __o, size_type __pos = 0) const noexcept {
         return find_first_of(__o.__data_, __pos, __o.__size_);
     }
-    size_type find_first_of(basic_string_view<_CharT, _Traits> __sv, size_type __pos = 0) const noexcept { return find_first_of(__sv.data(), __pos, __sv.size()); }
+    template <class _Tp, class = __if_view<_Tp>> size_type find_first_of(const _Tp& __t, size_type __pos = 0) const noexcept {
+        const __view __sv = __t;
+        return find_first_of(__sv.data(), __pos, __sv.size());
+    }
     size_type find_first_of(_CharT __ch, size_type __pos = 0) const noexcept { return find(__ch, __pos); }
 
     size_type find_last_of(const _CharT* __s, size_type __pos, size_type __n) const noexcept {
@@ -490,7 +517,10 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type find_last_of(const basic_string& __o, size_type __pos = npos) const noexcept {
         return find_last_of(__o.__data_, __pos, __o.__size_);
     }
-    size_type find_last_of(basic_string_view<_CharT, _Traits> __sv, size_type __pos = npos) const noexcept { return find_last_of(__sv.data(), __pos, __sv.size()); }
+    template <class _Tp, class = __if_view<_Tp>> size_type find_last_of(const _Tp& __t, size_type __pos = npos) const noexcept {
+        const __view __sv = __t;
+        return find_last_of(__sv.data(), __pos, __sv.size());
+    }
     size_type find_last_of(_CharT __ch, size_type __pos = npos) const noexcept { return rfind(__ch, __pos); }
 
     size_type find_first_not_of(const _CharT* __s, size_type __pos, size_type __n) const noexcept {
@@ -505,7 +535,10 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type find_first_not_of(const basic_string& __o, size_type __pos = 0) const noexcept {
         return find_first_not_of(__o.__data_, __pos, __o.__size_);
     }
-    size_type find_first_not_of(basic_string_view<_CharT, _Traits> __sv, size_type __pos = 0) const noexcept { return find_first_not_of(__sv.data(), __pos, __sv.size()); }
+    template <class _Tp, class = __if_view<_Tp>> size_type find_first_not_of(const _Tp& __t, size_type __pos = 0) const noexcept {
+        const __view __sv = __t;
+        return find_first_not_of(__sv.data(), __pos, __sv.size());
+    }
     size_type find_first_not_of(_CharT __ch, size_type __pos = 0) const noexcept {
         for (size_type __i = __pos; __i < __size_; ++__i) {
             if (!_Traits::eq(__data_[__i], __ch)) return __i;
@@ -528,7 +561,10 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type find_last_not_of(const basic_string& __o, size_type __pos = npos) const noexcept {
         return find_last_not_of(__o.__data_, __pos, __o.__size_);
     }
-    size_type find_last_not_of(basic_string_view<_CharT, _Traits> __sv, size_type __pos = npos) const noexcept { return find_last_not_of(__sv.data(), __pos, __sv.size()); }
+    template <class _Tp, class = __if_view<_Tp>> size_type find_last_not_of(const _Tp& __t, size_type __pos = npos) const noexcept {
+        const __view __sv = __t;
+        return find_last_not_of(__sv.data(), __pos, __sv.size());
+    }
     size_type find_last_not_of(_CharT __ch, size_type __pos = npos) const noexcept {
         if (__size_ == 0) return npos;
         size_type __i = (__pos < __size_) ? __pos : (__size_ - 1);
@@ -547,10 +583,18 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     }
     int compare(const basic_string& __o) const noexcept { return compare(__o.__data_, __o.__size_); }
     int compare(const _CharT* __s) const noexcept { return compare(__s, _Traits::length(__s)); }
-    int compare(size_type __pos, size_type __count, const basic_string& __o) const {
-        return compare(__pos, __count, basic_string_view<_CharT, _Traits>(__o.__data_, __o.__size_));
+    template <class _Tp, class = __if_view<_Tp>> int compare(const _Tp& __t) const noexcept {
+        const __view __sv = __t;
+        return compare(__sv.data(), __sv.size());
     }
-    int compare(size_type __pos, size_type __count, basic_string_view<_CharT, _Traits> __sv) const {
+    template <class _Tp, class = __if_view<_Tp>> int compare(size_type __pos, size_type __count, const _Tp& __t, size_type __from, size_type __n = npos) const {
+        return compare(__pos, __count, __part(__t, __from, __n));
+    }
+    int compare(size_type __pos, size_type __count, const basic_string& __o) const {
+        return compare(__pos, __count, __view(__o.__data_, __o.__size_));
+    }
+    template <class _Tp, class = __if_view<_Tp>> int compare(size_type __pos, size_type __count, const _Tp& __t) const {
+        const __view __sv = __t;
         if (__pos > __size_) __throw_out_of_range("basic_string::compare");
         size_type __rlen = (__count < __size_ - __pos) ? __count : (__size_ - __pos);
         size_type __mlen = __rlen < __sv.size() ? __rlen : __sv.size();

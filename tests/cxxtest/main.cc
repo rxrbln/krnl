@@ -463,6 +463,15 @@ void test_newer_members() {
         std::weak_ptr<Self> weak = sp, other = sp; std::weak_ptr<Base> base = weak, moved = std::move(other); CHECK(moved.use_count() == 1 && other.expired()); CHECK(base.lock()->b == 1); base.reset(); base = weak; CHECK(base.lock().get() == sp.get());
         sp.reset(); std::weak_ptr<const Self> late = weak; CHECK(seen.expired() && base.expired() && moved.expired() && !late.lock());
     }
+    {
+        struct Name { std::string text; operator const std::string&() const { return text; } operator std::string_view() const { return text; } }; // both kinds of string
+        const Name n{"ab"}; std::string s(n), t; t = n; CHECK(s == "ab" && t == "ab"); s += n; s.append(n); s.append(n, 1); CHECK(s == "abababb" && s.assign(n, 1, 1) == "b" && s.assign(n) == "ab");
+        CHECK(s.insert(1, n) == "aabb" && s.insert(0, n, 1) == "baabb" && s.replace(0, 1, n) == "abaabb" && s.replace(0, 2, n, 1, 1) == "baabb");
+        CHECK(s.find(n) == 2 && s.rfind(n) == 2 && s.find_first_of(n) == 0 && s.find_last_of(n) == 4 && s.find_first_not_of(n) == s.npos && s.find_last_not_of(n) == s.npos);
+        CHECK(t.compare(n) == 0 && t.compare(1, 1, n) > 0 && t.compare(1, 1, n, 1) == 0 && t.compare(std::string_view("b")) < 0 && t.compare(0, 1, std::string("a")) == 0);
+        char word[] = "abc"; std::string w = word; w += word; w.append(word, 2); w += std::string("x"); w += std::string_view("y"); w.append("pqr", 1, 1); CHECK(w == "abcabcabxyq" && w.assign(w, 3, 2) == "ab" && w.assign(w) == "ab" && w.append(w) == "abab" && std::string(w, 1, 2) == "ba");
+        static_assert(!std::is_convertible_v<std::string_view, std::string> && std::is_constructible_v<std::string, std::string_view> && !std::is_constructible_v<std::string, int*>);
+    }
     const std::string_view views[] = {"a", "bc"}; // strings are made of views, but views do not become strings
     const std::vector<std::string> strings(std::begin(views), std::end(views)); CHECK(strings.size() == 2 && strings[1] == "bc");
     std::bitset<70> b(5); b <<= 66; CHECK(b.count() == 2 && b[66] && b[68]); b >>= 65; CHECK(b == std::bitset<70>(10)); b = ~b; CHECK(b.count() == 68 && !b.all() && b.any()); b.set(); CHECK(b.all()); b <<= 69; CHECK(b.count() == 1 && b.test(69)); CHECK(std::bitset<5>("10110").to_string() == "10110" && std::bitset<5>("10110").to_ulong() == 22); CHECK((std::bitset<4>(3) ^ std::bitset<4>(6)) == std::bitset<4>(5));
