@@ -1734,6 +1734,51 @@ bool test_x87_fist_and_fild64_jit() {
     return true;
 }
 
+// Keep the worker state deterministic by marking a translated region pending
+// without starting a compiler thread that could finish during the switch.
+bool test_pending_mode_switch(bool enable_paging) {
+    Vm vm;
+    Console console;
+    PciBus pci;
+    if (!vm.create_software(2u << 20)) return false;
+    Machine machine(vm, console, pci);
+    machine.translate(true);
+    machine.set_cycles(1);
+    auto& interp = machine.cpu(0).interpreter();
+    auto& jit = interp.jit();
+    constexpr uint8_t code[] = {
+        0x90, 0x43, 0xEB, 0xFD, // nop; inc bx; jmp back to inc
+        0x0F, 0x01, 0xF0,       // lmsw ax
+        0x0F, 0x22, 0xC0        // mov cr0,eax
+    };
+    uint8_t* const ram = vm.at(kCode, sizeof(code));
+    memcpy(ram, code, sizeof(code));
+    abi::x86::VmRegs g{};
+    g.cs = {0, 0x9B, 0xFFFF, 0};
+    g.ds = g.es = g.ss = g.fs = g.gs = {0, 0x93, 0xFFFF, 0};
+    g.cr0 = 0x10;
+    g.rflags = 2;
+    auto step = [&](unsigned offset, unsigned ax) {
+        interp.take_executed();
+        g.rip = kCode + offset;
+        g.rax = ax;
+        return vm.set_regs(g) && interp.run(0) && vm.get_regs(g);
+    };
+    if (!step(0, 0)) return false;
+    Region* const r = jit.translate(kCode + 1);
+    if (!r || !jit.enter(*r)) return false;
+    r->rejit_pending = true;
+    const auto gen = r->rejit_gen;
+    if (!step(4, 1) || g.cr0 != 0x11 || !r->rejit_pending || r->rejit_gen != gen) return false;
+    if (!step(7, 0x10) || g.cr0 != 0x10 || !r->rejit_pending || r->rejit_gen != gen) return false;
+    if (enable_paging) {
+        if (!step(7, 0x80000011u) || g.cr0 != 0x80000011u) return false;
+        return !r->rejit_pending && r->rejit_gen != gen;
+    }
+    ram[1] = 0x4B; // dec bx replaces inc bx while the translation awaits verification
+    return !jit.enter(*r) && !r->rejit_pending && r->rejit_gen != gen;
+}
+
 // Security regression (S14): 8-byte memory access past 32-bit segment limit must NOT bypass JIT bounds check.
 bool test_jit_seg_limit_8byte() {
     auto run_once = [](bool jit_on, uint32_t& out_ecx) -> bool {
@@ -3293,6 +3338,7 @@ int main(int argc, char** argv) {
         if (!test_dos_fcb_and_lfn_hardening()) printf("dos fcb rename / lfn glob security: FAILED\n"), ++failed;
         if (!test_linux_abi_hardening()) printf("linux_abi bounds / sysroot / fd security: FAILED\n"), ++failed;
         if (!test_x87_fist_and_fild64_jit()) printf("x87 FIST/FISTP/FILD64 JIT: FAILED\n"), ++failed;
+        if (!test_pending_mode_switch(false) || !test_pending_mode_switch(true)) printf("pending JIT mode switch: FAILED\n"), ++failed;
         if (!test_jit_seg_limit_8byte()) printf("jit 8-byte segment limit security: FAILED\n"), ++failed;
         if (!test_jit_div64_bsf_packed_sse()) printf("jit 64-bit DIV/BSF/packed SSE: FAILED\n"), ++failed;
         if (!test_mmx_x87_aliasing()) printf("mmx x87 aliasing / EMMS: FAILED\n"), ++failed;

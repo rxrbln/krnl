@@ -1507,7 +1507,10 @@ bool Interpreter::step_0f(const Insn& in) {
                 if (!_ok) return false;
                 const uint64_t old_cr0 = _g.cr0;
                 _g.cr0 = (_g.cr0 & ~0xFu) | (v & 0xFu) | (_g.cr0 & kCr0Pe);
-                if ((old_cr0 ^ _g.cr0) & kCr0Pe) flush(), update_cpl();
+                if ((old_cr0 ^ _g.cr0) & kCr0Pe) {
+                    flush(!(_g.cr0 & kCr0Pg));
+                    update_cpl();
+                }
                 set_shape();
                 break;
             }
@@ -1785,7 +1788,7 @@ bool Interpreter::step_0f(const Insn& in) {
                     _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4;
                     const bool mode_change = cr == 0 ? ((old_cr0 ^ _g.cr0) & (kCr0Pe | kCr0Pg)) != 0 : ((old_cr4 ^ _g.cr4) & (kCr4Pse | kCr4Pae)) != 0;
                     const bool tlb_change = cr == 0 ? ((old_cr0 ^ _g.cr0) & kCr0Wp) != 0 : ((old_cr4 ^ _g.cr4) & (kCr4Pge | kCr4Smep | kCr4Smap)) != 0;
-                    if (mode_change) flush();
+                    if (mode_change) flush(cr == 0 && !((old_cr0 | _g.cr0) & kCr0Pg));
                     else if (tlb_change) {
                         flush_tlb();
                         if (cr == 4 && ((old_cr4 ^ _g.cr4) & (kCr4Pge | kCr4Smep))) {
