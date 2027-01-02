@@ -10,9 +10,9 @@ using gpu::video::H264;
 constexpr uint32_t bitstream = 0;
 constexpr uint32_t slots = gpu::video::max_h264_refs + 1;
 constexpr uint32_t page(uint32_t n) { return (n + 4095) & ~4095u; }
-constexpr uint32_t pitch(const H264& h) { return (h.width + 127) & ~127u; }
-constexpr uint32_t uv_offset(const H264& h) { return pitch(h) * ((h.height + 31) & ~31u); }
-constexpr uint32_t image(const H264& h) { return uv_offset(h) + pitch(h) * ((h.height / 2 + 31) & ~31u); }
+constexpr uint32_t pitch(const gpu::video::FrameInfo& h) { return (h.width * h.sample_bytes() + 127) & ~127u; }
+constexpr uint32_t uv_offset(const gpu::video::FrameInfo& h) { return pitch(h) * ((h.height + 31) & ~31u); }
+constexpr uint32_t image(const gpu::video::FrameInfo& h) { return uv_offset(h) + pitch(h) * ((h.height / 2 + 31) & ~31u); }
 // One cache line per macroblock column, multiplied by each row store's depth.
 constexpr uint32_t row(const H264& h) { return page(h.width * 4); }
 constexpr uint32_t scratch = bitstream + gpu::video::max_access_unit + 4096;
