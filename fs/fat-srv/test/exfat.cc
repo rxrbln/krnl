@@ -1,5 +1,5 @@
 // exFAT directory boundaries, FAT chains, valid data lengths, and random changes of a directory tree against a model
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../exfat_write.h"
@@ -16,6 +16,7 @@ namespace {
 
 struct Disk {
     std::vector<uint8_t> bytes;
+    unsigned reads = 0;
     bool fail_sync = false;
     bool fsync_all() { return !fail_sync; }
     void discard_sectors(uint32_t sec, uint32_t n) { std::memset(sec_get(sec), 0xaa, n * 512); }
@@ -23,7 +24,7 @@ struct Disk {
     bool transfer(bool write, uint32_t sec, char* dst, const char* src, uint32_t len) {
         auto* p = sec_get(sec);
         if (!p || len > bytes.size() - sec * 512) return false;
-        if (!write) std::memcpy(dst, p, len);
+        if (!write) ++reads, std::memcpy(dst, p, len);
         else if (src) std::memcpy(p, src, len);
         else std::memset(p, 0, len);
         return true;
@@ -82,6 +83,36 @@ void fixture(Disk& disk) {
     std::memset(disk.sec_get(28), 'A', 512);
     std::memset(disk.sec_get(29), 'B', 512);
     std::memset(disk.sec_get(30), 'C', 512);
+}
+
+void read_runs() {
+    Disk disk{std::vector<uint8_t>(64 * 512)};
+    fixture(disk);
+    exfat::Volume v;
+    assert(v.mount(disk, disk.sec_get(0)));
+    exfat::File f;
+    f.first_clus = 5;
+    f.contiguous = true;
+    f.size = 4 * 512;
+    f.valid = 3 * 512 + 7;
+    char out[4 * 512];
+    std::memset(disk.sec_get(v.sector(8)), 'D', 512);
+    assert(v.read(disk, f, 0, out, sizeof(out)) == sizeof(out));
+    assert(disk.reads == 1);
+    for (unsigned i = 0; i < sizeof(out); ++i) assert(out[i] == (i < f.valid ? "ABCD"[i / 512] : 0));
+
+    // The same first two clusters followed by a gap, then two adjacent clusters.
+    f.contiguous = false;
+    f.valid = f.size;
+    auto* table = disk.sec_get(v.fat);
+    abi::wr_le32(table + 5 * 4, 6);
+    abi::wr_le32(table + 6 * 4, 8);
+    abi::wr_le32(table + 8 * 4, 9);
+    std::memset(disk.sec_get(v.sector(9)), 'E', 512);
+    disk.reads = 0;
+    assert(v.read(disk, f, 0, out, sizeof(out)) == sizeof(out));
+    assert(disk.reads == 2);
+    for (unsigned i = 0; i < sizeof(out); ++i) assert(out[i] == "ABDE"[i / 512]);
 }
 
 void writes() {
@@ -366,6 +397,7 @@ int main() {
     assert(volume.scan(disk, root, visit) && matches == 1);
     disk.sec_get(11)[17] ^= 1;
     assert(!volume.mount(disk, disk.sec_get(0)));
+    read_runs();
     writes();
     unsigned done[5]{};
     for (unsigned seed = 0; seed < 40; ++seed) tree(seed, done);

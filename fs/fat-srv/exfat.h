@@ -1,10 +1,11 @@
 // exFAT volumes on the FAT service's 512-byte sector cache
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "fs/exfat.h"
+#include "read_run.h"
 
 namespace exfat {
 
@@ -148,11 +149,19 @@ struct Volume : Geometry {
             if (!contains(c)) return -1;
             const uint32_t sec = sector(c) + (pos % bytes) / 512;
             if (!(pos % 512)) {
-                uint32_t chunk = bytes - pos % bytes;
-                if (chunk > len - copied) chunk = len - copied;
+                uint32_t chunk = len - copied;
                 if (chunk > f.valid - pos) chunk = static_cast<uint32_t>(f.valid - pos);
                 chunk &= ~511u;
                 if (chunk) {
+                    if (f.contiguous) {
+                        const uint32_t advance = (pos % bytes + uint64_t{chunk} - 1) / bytes;
+                        if (advance >= clusters - (c - kFirstCluster)) return -1;
+                        c += advance;
+                    } else {
+                        chunk = fat::read_run(c, pos % bytes, bytes, chunk, [&](uint32_t at) {
+                            return contains(at + 1) ? next(disk, at, false) : kLastCluster;
+                        });
+                    }
                     if (!disk.transfer(false, sec, dst + copied, nullptr, chunk)) return -1;
                     pos += chunk;
                     copied += chunk;
