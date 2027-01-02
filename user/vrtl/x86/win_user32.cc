@@ -1433,6 +1433,12 @@ uint32_t Win::gdi_create_compat_dc(Machine&, abi::x86::VmRegs&) {
 }
 uint32_t Win::gdi_delete_dc(Machine&, abi::x86::VmRegs& regs) { return close_handle_kind(arg(regs, 0), kind_bit(HandleKind::kDc)) ? 1u : 0u; }
 
+bool Win::dib_rgb565(uint32_t bmi) {
+    // BI_BITFIELDS masks follow BITMAPINFOHEADER or occupy the same offsets in V4/V5.
+    return rd32(bmi) >= 40u && rd32(bmi + 16u) == 3u && gptr(bmi, 52u) &&
+           rd32(bmi + 40u) == 0xF800u && rd32(bmi + 44u) == 0x07E0u && rd32(bmi + 48u) == 0x001Fu;
+}
+
 uint32_t Win::gdi_create_dib_section(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t bmi = arg(regs, 1), ppv = arg(regs, 3);
     if (!bmi || !gptr(bmi, 40u)) return 0;
@@ -1458,6 +1464,7 @@ uint32_t Win::gdi_create_dib_section(Machine&, abi::x86::VmRegs& regs) {
     dib->width = static_cast<uint32_t>(w);
     dib->height = h;
     dib->bpp = bpp;
+    dib->rgb565 = bpp == 16u && dib_rgb565(bmi);
     dib->pitch = pitch;
     dib->top_down = top_down;
     const uint32_t usage = arg(regs, 2);
@@ -1696,14 +1703,12 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
             }
         }
     } else if (src.bpp == 16u) {
-        if (_dd_lut555.empty()) {
-            _dd_lut555.resize(32768u);
-            for (uint32_t i = 0; i < 32768u; ++i) {
-                const uint32_t r5 = (i >> 10) & 0x1Fu, g5 = (i >> 5) & 0x1Fu, b5 = i & 0x1Fu;
-                _dd_lut555[i] = 0xFF000000u | (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
-            }
+        auto& lut = src.rgb565 ? _dd_lut565 : _dd_lut555;
+        const uint32_t mask = src.rgb565 ? 0xFFFFu : 0x7FFFu;
+        if (lut.empty()) {
+            lut.resize(mask + 1u);
+            for (uint32_t i = 0; i <= mask; ++i) lut[i] = 0xFF000000u | src.unpack16(static_cast<uint16_t>(i));
         }
-        const uint32_t* const lut = _dd_lut555.data();
         for (int32_t y = 0; y < ih; ++y) {
             const uint32_t ry = static_cast<uint32_t>(csy + y);
             const uint32_t src_row = src.top_down ? ry : (src.height - 1u - ry);
@@ -1712,12 +1717,12 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
             if (is_srccopy) {
                 for (int32_t x = 0; x < iw; ++x) {
                     uint16_t p = Vm::load<uint16_t>(row + static_cast<size_t>(x) * 2u);
-                    dst[x] = lut[p & 0x7FFFu];
+                    dst[x] = lut[p & mask];
                 }
             } else {
                 for (int32_t x = 0; x < iw; ++x) {
                     uint16_t p = Vm::load<uint16_t>(row + static_cast<size_t>(x) * 2u);
-                    dst[x] = apply_rop(dst[x], lut[p & 0x7FFFu]);
+                    dst[x] = apply_rop(dst[x], lut[p & mask]);
                 }
             }
         }
@@ -1808,8 +1813,7 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
                 const int64_t rx = static_cast<int64_t>(sx) + static_cast<int64_t>(acc_x >> 16);
                 if (rx >= 0 && rx < static_cast<int64_t>(src.width)) {
                     uint16_t p = Vm::load<uint16_t>(row + static_cast<size_t>(rx) * 2u);
-                    const uint32_t r5 = (p >> 10) & 0x1Fu, g5 = (p >> 5) & 0x1Fu, b5 = p & 0x1Fu;
-                    dst[static_cast<size_t>(static_cast<int64_t>(dx) + x)] = 0xFF000000u | (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+                    dst[static_cast<size_t>(static_cast<int64_t>(dx) + x)] = 0xFF000000u | src.unpack16(p);
                 }
             }
         } else if (src.bpp == 24u) {
@@ -1984,8 +1988,7 @@ uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
                                 }
                             } else if (s.bpp == 16u) {
                                 uint16_t p16 = Vm::load<uint16_t>(srow + sxp * 2u);
-                                const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
-                                src_rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+                                src_rgb = s.unpack16(p16);
                             } else if (s.bpp == 24u) {
                                 src_rgb = (static_cast<uint32_t>(srow[sxp * 3u + 2u]) << 16) |
                                           (static_cast<uint32_t>(srow[sxp * 3u + 1u]) << 8) |

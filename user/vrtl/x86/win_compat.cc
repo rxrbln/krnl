@@ -2065,7 +2065,7 @@ uint32_t Win::gdi_line_to(Machine&, abi::x86::VmRegs& regs) {
     const uint8_t cr_r = static_cast<uint8_t>(cr & 0xFFu);
     const uint8_t cr_g = static_cast<uint8_t>((cr >> 8) & 0xFFu);
     const uint8_t cr_b = static_cast<uint8_t>((cr >> 16) & 0xFFu);
-    const uint16_t c16 = static_cast<uint16_t>(((cr_r >> 3) << 10) | ((cr_g >> 3) << 5) | (cr_b >> 3));
+    const uint16_t c16 = dib ? dib->pack16(cr_r, cr_g, cr_b) : 0u;
     auto plot = [&](int32_t px, int32_t py) {
         if (dib && dp) {
             if (px < 0 || py < 0 || px >= static_cast<int32_t>(dib->width) || py >= static_cast<int32_t>(dib->height)) return;
@@ -2597,8 +2597,7 @@ uint32_t Win::gdi_stretch_blt(Machine&, abi::x86::VmRegs& regs) {
                             else if (s.bpp == 24u) rgb = (static_cast<uint32_t>(srow[rx * 3 + 2]) << 16) | (static_cast<uint32_t>(srow[rx * 3 + 1]) << 8) | srow[rx * 3];
                             else if (s.bpp == 16u) {
                                 uint16_t p16 = Vm::load<uint16_t>(srow + rx * 2);
-                                const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
-                                rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+                                rgb = s.unpack16(p16);
                             }
                             const uint32_t px = 0xFF000000u | rgb;
                             Vm::store(drow + dxp * 4u, px);
@@ -2651,6 +2650,7 @@ uint32_t Win::gdi_stretch_dibits(Machine&, abi::x86::VmRegs& regs) {
     tmp.width = static_cast<uint32_t>(w);
     tmp.height = h;
     tmp.bpp = bpp;
+    tmp.rgb565 = bpp == 16u && dib_rgb565(bmi);
     tmp.pitch = pitch;
     tmp.top_down = top_down;
     const uint32_t color_use = arg(regs, 11);
@@ -2734,8 +2734,7 @@ uint32_t Win::gdi_stretch_dibits(Machine&, abi::x86::VmRegs& regs) {
                             else if (tmp.bpp == 24u) rgb = (static_cast<uint32_t>(srow[rx * 3 + 2]) << 16) | (static_cast<uint32_t>(srow[rx * 3 + 1]) << 8) | srow[rx * 3];
                             else if (tmp.bpp == 16u) {
                                 uint16_t p16 = Vm::load<uint16_t>(srow + rx * 2);
-                                const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
-                                rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+                                rgb = tmp.unpack16(p16);
                             }
                             const uint32_t px = 0xFF000000u | rgb;
                             Vm::store(drow + dxp * 4u, px);
@@ -2805,6 +2804,7 @@ uint32_t Win::gdi_set_dibits_to_device(Machine&, abi::x86::VmRegs& regs) {
     tmp.width = static_cast<uint32_t>(w);
     tmp.height = scan_h;
     tmp.bpp = bpp;
+    tmp.rgb565 = bpp == 16u && dib_rgb565(bmi);
     tmp.pitch = pitch;
     tmp.top_down = top_down;
     const uint32_t color_use = arg(regs, 11);
@@ -2861,8 +2861,7 @@ uint32_t Win::gdi_set_dibits_to_device(Machine&, abi::x86::VmRegs& regs) {
                             else if (bpp == 24u) rgb = (static_cast<uint32_t>(srow[rx * 3 + 2]) << 16) | (static_cast<uint32_t>(srow[rx * 3 + 1]) << 8) | srow[rx * 3];
                             else if (bpp == 16u) {
                                 uint16_t p16 = Vm::load<uint16_t>(srow + rx * 2);
-                                const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
-                                rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+                                rgb = tmp.unpack16(p16);
                             }
                             const uint32_t px = 0xFF000000u | rgb;
                             Vm::store(drow + static_cast<size_t>(tx) * 4u, px);
@@ -4027,7 +4026,7 @@ uint32_t Win::u32_fill_rect(Machine&, abi::x86::VmRegs& regs) {
         const uint8_t cr_r = static_cast<uint8_t>(cr & 0xFFu);
         const uint8_t cr_g = static_cast<uint8_t>((cr >> 8) & 0xFFu);
         const uint8_t cr_b = static_cast<uint8_t>((cr >> 16) & 0xFFu);
-        const uint16_t c16 = static_cast<uint16_t>(((cr_r >> 3) << 10) | ((cr_g >> 3) << 5) | (cr_b >> 3));
+        const uint16_t c16 = d.pack16(cr_r, cr_g, cr_b);
         uint8_t c8 = 0;
         if (d.bpp == 8u) {
             int32_t best_d = 0x7FFFFFFF;
