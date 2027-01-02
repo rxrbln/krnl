@@ -838,7 +838,9 @@ private:
 } // namespace media
 
 #include "media/audio_aac.h"
+#include "media/audio_mp3.h"
 #include "media/audio_opus.h"
+#include "media/audio_vorbis.h"
 
 namespace media {
 
@@ -850,6 +852,10 @@ inline std::unique_ptr<AudioDecoder> create_audio_decoder(const StreamInfo& stre
         dec = std::make_unique<AacAudioDecoder>();
     } else if (stream.codec == CodecId::Opus) {
         dec = std::make_unique<OpusAudioDecoder>();
+    } else if (stream.codec == CodecId::Mp3) {
+        dec = std::make_unique<Mp3AudioDecoder>();
+    } else if (stream.codec == CodecId::Vorbis) {
+        dec = std::make_unique<VorbisAudioDecoder>();
     } else {
         dec = std::make_unique<PcmAudioDecoder>();
     }

@@ -60,7 +60,7 @@ const char* file_extension(const char* path) {
     return dot;
 }
 
-bool ext_eq_ci(const char* ext, const char* want) {
+[[maybe_unused]] bool ext_eq_ci(const char* ext, const char* want) {
     if (!ext || !want) return false;
     while (*ext && *want) {
         if (std::tolower(static_cast<unsigned char>(*ext)) != std::tolower(static_cast<unsigned char>(*want)))
@@ -786,11 +786,14 @@ public:
         stream_ = stream;
         codec_ = stream.codec;
         switch (stream.codec) {
-        case CodecId::H264: vc_ = video::Codec::H264; break;
-        case CodecId::Hevc: vc_ = video::Codec::Hevc; break;
-        case CodecId::Av1:  vc_ = video::Codec::Av1;  break;
+        case CodecId::H264:  vc_ = video::Codec::H264;  break;
+        case CodecId::Hevc:  vc_ = video::Codec::Hevc;  break;
+        case CodecId::Av1:   vc_ = video::Codec::Av1;   break;
+        case CodecId::Mpeg2: vc_ = video::Codec::Mpeg2; break;
+        case CodecId::Mpeg4: vc_ = video::Codec::Mpeg4; break;
+        case CodecId::Vc1:   vc_ = video::Codec::Vc1;   break;
         case CodecId::Mjpeg:
-        case CodecId::Jpeg: vc_ = video::Codec::Jpeg; break;
+        case CodecId::Jpeg:  vc_ = video::Codec::Jpeg;  break;
         default: return false;
         }
         if (dec_.open(vc_) != 0) return false;
@@ -806,7 +809,8 @@ public:
         if (pkt.data.empty()) return false;
         const uint8_t* payload = pkt.data.data();
         size_t payload_sz = pkt.data.size();
-        if (codec_ == CodecId::H264 || codec_ == CodecId::Hevc) {
+        if (codec_ == CodecId::H264 || codec_ == CodecId::Hevc ||
+            codec_ == CodecId::Mpeg2 || codec_ == CodecId::Mpeg4 || codec_ == CodecId::Vc1) {
             build_annexb(pkt.data.data(), pkt.data.size());
             payload = annexb_.data();
             payload_sz = annexb_.size();
@@ -1537,11 +1541,11 @@ bool MediaCodecMux::decode_image(const uint8_t* data, size_t size, ImageFrame& o
 
 std::string MediaCodecMux::list_codecs() {
     ensure_default_plugins_scanned();
-    std::string out = "containers: wav, aiff, au, flac, adts/aac, mp4/m4a, webm/mkv/mka, ogg, ivf, annexb, mjpeg";
+    std::string out = "containers: wav, aiff, au, flac, adts/aac, mp3, mp4/m4a, webm/mkv/mka, ogg, avi, mpegts, ivf, annexb, mjpeg";
 #ifdef KRNL_MEDIA_MUX_SYNTH
     out += ", midi, opl";
 #endif
-    out += "\naudio: pcm (u8/s8/s16/s24/s32/f32/f64, le/be), mulaw, alaw, ima-adpcm, flac (8..32-bit), aac-lc, opus";
+    out += "\naudio: pcm (u8/s8/s16/s24/s32/f32/f64, le/be), mulaw, alaw, ima-adpcm, flac (8..32-bit), mp3, vorbis, aac-lc, opus";
 #ifdef KRNL_MEDIA_MUX_SYNTH
     out += ", midi (sf2/opl3), opl3";
 #endif
@@ -1555,6 +1559,15 @@ std::string MediaCodecMux::list_codecs() {
             if (drm.caps & abi::kDrmCapHevc) hw += " hevc";
             if (drm.caps & abi::kDrmCapAv1)  hw += " av1";
             if (drm.caps & abi::kDrmCapJpeg) hw += " jpeg";
+            auto probe_op = [&](abi::DrmOp op) -> bool {
+                abi::DrmReq q{};
+                q.op = uint32_t(op);
+                abi::DrmResp r{};
+                return drm.call(q, r) == 0 && r.handle > 0;
+            };
+            if (probe_op(abi::DrmOp::kMpeg2Submit)) hw += " mpeg2";
+            if (probe_op(abi::DrmOp::kMpeg4Submit)) hw += " mpeg4";
+            if (probe_op(abi::DrmOp::kVc1Submit))   hw += " vc1";
             out += "\nhw_video:";
             out += hw.empty() ? " none" : hw;
             if (drm.driver[0]) {

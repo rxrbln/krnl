@@ -6,7 +6,7 @@
 
 namespace video {
 using Format = abi::VideoFormat;
-enum class Codec { H264, Hevc, Av1, Jpeg };
+enum class Codec { H264, Hevc, Av1, Jpeg, Mpeg2, Mpeg4, Vc1 };
 
 // Synchronous independent AVC pictures. Fill input() directly with tightly
 // packed NV12. Packet bytes remain valid until encode() or close().

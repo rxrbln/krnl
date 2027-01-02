@@ -71,9 +71,9 @@ bend and its range, vibrato and the pedal. Bytes play in the distances in which 
 
 `libmedia` (`/lib/libmedia.so`, `include/media/codec.h`, `lib/media/codec_mux.h`) provides a unified system-wide codec multiplexing library for audio, video, and images (also exporting the `KrnlAudioCodecOps` audio subset in `include/snd/audio_codec.h`). Any application (`play`, browsers, media players) can open files/buffers or instantiate codecs automatically without wiring individual decoders:
 
-- **Containers**: WAV, AIFF/AIFF-C, Sun/NeXT AU, native FLAC, raw ADTS AAC, MP4/M4A/MOV/fMP4, WebM/MKV/MKA, Ogg, IVF, Annex-B H.264, MJPEG, Standard MIDI (`.mid`), and raw OPL3 register streams (`.opl`).
-- **Audio codecs**: PCM (U8/S8/S16/S24/S32/F32/F64), µ-law, A-law, IMA-ADPCM, FLAC, AAC-LC, Opus (RFC 6716 CELT), and synthesized MIDI (SoundFont 2 or OPL3 fallback) / OPL3 via `libsndsynth`, with seamless windowed-sinc resampling (`media::AudioResampler`).
-- **Video codecs**: Automatic GPU/DRM hardware decode probing (`H.264`, `HEVC`, `AV1`, `JPEG` via `/dev/drm` when supported by the active GPU driver) with transparent fallback to built-in software decoders (`H.264`, `VP9`, `AV1`, `VP8`, `Indeo 4`, `MJPEG`, raw RGB/YUV).
+- **Containers**: WAV, AIFF/AIFF-C, Sun/NeXT AU, native FLAC, raw ADTS AAC, MP3 (ID3v2/ID3v1/Xing/VBRI), MP4/M4A/MOV/fMP4, WebM/MKV/MKA, Ogg, AVI, MPEG-TS (`.ts`/`.m2ts`), IVF, Annex-B H.264/HEVC, MJPEG, Standard MIDI (`.mid`), and raw OPL3 register streams (`.opl`).
+- **Audio codecs**: PCM (U8/S8/S16/S24/S32/F32/F64), µ-law, A-law, IMA-ADPCM, FLAC, MP3 (MPEG-1/2/2.5 Layer III), Ogg Vorbis (Vorbis I), AAC-LC, Opus (RFC 6716 CELT), and synthesized MIDI (SoundFont 2 or OPL3 fallback) / OPL3 via `libsndsynth`, with seamless windowed-sinc resampling (`media::AudioResampler`).
+- **Video codecs**: Automatic GPU/DRM hardware decode probing (`H.264`, `HEVC`, `AV1`, `JPEG`, `MPEG-2`, `MPEG-4`, `VC-1` via `/dev/drm` when supported by the active GPU driver) with transparent fallback to built-in software decoders (`H.264`, `VP9`, `AV1`, `VP8`, `Indeo 4`, `MJPEG`, raw RGB/YUV).
 - **Image codecs**: Auto-probing decode for PNG, JPEG, JXL, GIF, WebP, BMP, PNM, and QOI to RGBA8.
 - **Drop-in plugins**: Shared libraries in `/lib/media/*.so` (exporting `krnl_media_plugin()` for audio/video/image decoders) and `/lib/audio/*.so` (exporting `krnl_audio_codec_plugin()`), or runtime registration via `KrnlMediaOps`.
 

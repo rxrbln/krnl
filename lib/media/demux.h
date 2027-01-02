@@ -20,6 +20,8 @@ inline ContainerId detect_container(const uint8_t* data, size_t len) {
     if (!data || len < 4) return ContainerId::Unknown;
     if (len >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WAVE", 4) == 0)
         return ContainerId::Wav;
+    if (len >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "AVI ", 4) == 0)
+        return ContainerId::Avi;
     if (len >= 12 && std::memcmp(data, "FORM", 4) == 0 &&
         (std::memcmp(data + 8, "AIFF", 4) == 0 || std::memcmp(data + 8, "AIFC", 4) == 0))
         return ContainerId::Aiff;
@@ -43,6 +45,9 @@ inline ContainerId detect_container(const uint8_t* data, size_t len) {
     if ((len >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1) ||
         (len >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1))
         return ContainerId::AnnexB;
+    if ((len >= 377 && data[0] == 0x47 && data[188] == 0x47 && data[376] == 0x47) ||
+        (len >= 389 && data[4] == 0x47 && data[196] == 0x47 && data[388] == 0x47))
+        return ContainerId::MpegTs;
     size_t off = 0;
     bool has_id3 = false;
     if (len >= 10 && std::memcmp(data, "ID3", 3) == 0 &&
@@ -63,7 +68,11 @@ inline ContainerId detect_container(const uint8_t* data, size_t len) {
         const uint8_t sr_idx = (data[off + 2] >> 2) & 0x0Fu;
         if (flen >= min_hdr && sr_idx < 13 && flen <= len - off) return ContainerId::Adts;
     }
-    if (has_id3 || (len >= 2 && data[0] == 0xFF && (data[1] & 0xE0u) == 0xE0u))
+    if (has_id3) return ContainerId::Mp3;
+    if (len >= 4 && data[0] == 0xFF && (data[1] & 0xE0u) == 0xE0u &&
+        ((data[1] >> 3) & 3u) != 1u && ((data[1] >> 1) & 3u) == 1u &&
+        ((data[2] >> 4) & 0x0Fu) != 0u && ((data[2] >> 4) & 0x0Fu) != 15u &&
+        ((data[2] >> 2) & 3u) != 3u)
         return ContainerId::Mp3;
     return ContainerId::Unknown;
 }
@@ -406,7 +415,11 @@ public:
             else if (etype == fourcc("av01")) td.info.codec = CodecId::Av1;
             else if (etype == fourcc("vp08")) td.info.codec = CodecId::Vp8;
             else if (etype == fourcc("vp09")) td.info.codec = CodecId::Vp9;
+            else if (etype == fourcc("mp4v")) td.info.codec = CodecId::Mpeg4;
+            else if (etype == fourcc("mp2v") || etype == fourcc("m2v1") || etype == fourcc("mpeg") || etype == fourcc("hdv2")) td.info.codec = CodecId::Mpeg2;
+            else if (etype == fourcc("vc-1")) td.info.codec = CodecId::Vc1;
             else if (etype == fourcc("mp4a")) td.info.codec = CodecId::Aac;
+            else if (etype == fourcc(".mp3")) td.info.codec = CodecId::Mp3;
             else if (etype == fourcc("Opus")) td.info.codec = CodecId::Opus;
             else if (etype == fourcc("fLaC")) td.info.codec = CodecId::Flac;
             else if (etype == fourcc("sowt")) td.info.codec = CodecId::PcmS16LE;
@@ -477,6 +490,9 @@ public:
                         };
                         auto parse_dcd = [&](size_t b4, size_t e4) -> bool {
                             if (b4 + 13 > e4) return false;
+                            const uint8_t oti = data[b4];
+                            if (oti == 0x69u || oti == 0x6Bu) td.info.codec = CodecId::Mp3;
+                            else if (oti == 0xDDu) td.info.codec = CodecId::Vorbis;
                             size_t q = b4 + 13;
                             while (q < e4) {
                                 uint8_t t5 = 0; size_t b5 = 0, e5 = 0;
@@ -1141,6 +1157,24 @@ public:
             else if (cid == "V_AV1") st.codec = CodecId::Av1;
             else if (cid == "V_MPEG4/ISO/AVC") st.codec = CodecId::H264;
             else if (cid == "V_MPEGH/ISO/HEVC") st.codec = CodecId::Hevc;
+            else if (cid == "V_MPEG2" || cid == "V_MPEG1") st.codec = CodecId::Mpeg2;
+            else if (cid == "V_MPEG4/ISO/SP" || cid == "V_MPEG4/ISO/ASP" || cid == "V_MPEG4/ISO/AP") st.codec = CodecId::Mpeg4;
+            else if (cid == "V_MS/VFW/FOURCC" && st.extradata.size() >= 20) {
+                char fcc[4]{};
+                for (int k = 0; k < 4; ++k) {
+                    char ch = static_cast<char>(st.extradata[16 + k]);
+                    if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+                    fcc[k] = ch;
+                }
+                if (std::memcmp(fcc, "WVC1", 4) == 0 || std::memcmp(fcc, "WMV3", 4) == 0) st.codec = CodecId::Vc1;
+                else if (std::memcmp(fcc, "XVID", 4) == 0 || std::memcmp(fcc, "DIVX", 4) == 0 ||
+                         std::memcmp(fcc, "DX50", 4) == 0 || std::memcmp(fcc, "MP4V", 4) == 0 ||
+                         std::memcmp(fcc, "FMP4", 4) == 0) st.codec = CodecId::Mpeg4;
+                else if (std::memcmp(fcc, "MPG2", 4) == 0 || std::memcmp(fcc, "MPEG", 4) == 0) st.codec = CodecId::Mpeg2;
+                else if (std::memcmp(fcc, "H264", 4) == 0 || std::memcmp(fcc, "AVC1", 4) == 0) st.codec = CodecId::H264;
+                else if (std::memcmp(fcc, "MJPG", 4) == 0) st.codec = CodecId::Mjpeg;
+                else if (std::memcmp(fcc, "IV41", 4) == 0) st.codec = CodecId::Indeo4;
+            }
             else if (cid == "V_MJPEG") st.codec = CodecId::Mjpeg;
             else if (cid == "A_OPUS") st.codec = CodecId::Opus;
             else if (cid == "A_VORBIS") st.codec = CodecId::Vorbis;
@@ -1260,6 +1294,7 @@ public:
             std::vector<uint8_t> cur_pkt;
             size_t page_begin = 0;  // entries from here on belong to the page
             int64_t granule = -1;   // of the page before
+            std::vector<uint8_t> vorbis_hdr[3];
         };
         std::unordered_map<uint32_t, LogicalStream> serial_map;
 
@@ -1283,7 +1318,9 @@ public:
                 st.index = static_cast<uint32_t>(streams_.size());
                 st.track_id = serial;
                 streams_.push_back(std::move(st));
-                it = serial_map.emplace(serial, LogicalStream{streams_.back().index, 0, {}}).first;
+                LogicalStream nls{};
+                nls.stream_index = streams_.back().index;
+                it = serial_map.emplace(serial, std::move(nls)).first;
             }
             LogicalStream& ls = it->second;
             if ((hdr_type & 0x01u) == 0) ls.cur_pkt.clear(); // fresh packet
@@ -1314,6 +1351,7 @@ public:
                             st.sample_rate = abi::rd_le32(pk.data() + 12);
                             st.time_base = {1, static_cast<int64_t>(std::max(1u, st.sample_rate))};
                             st.extradata = pk;
+                            ls.vorbis_hdr[0] = pk;
                         } else if (pk.size() >= 51 && pk[0] == 0x7F && std::memcmp(pk.data() + 1, "FLAC", 4) == 0) {
                             st.type = MediaType::Audio;
                             st.codec = CodecId::Flac;
@@ -1335,6 +1373,28 @@ public:
                         }
                     } else {
                         // Skip OpusTags, Vorbis comment/setup, and Ogg FLAC metadata packets
+                        if (st.codec == CodecId::Vorbis && ls.cur_pkt.size() >= 7 &&
+                            std::memcmp(ls.cur_pkt.data() + 1, "vorbis", 6) == 0 &&
+                            (ls.cur_pkt[0] == 3u || ls.cur_pkt[0] == 5u)) {
+                            if (ls.cur_pkt[0] == 3u) ls.vorbis_hdr[1] = ls.cur_pkt;
+                            else if (ls.cur_pkt[0] == 5u) {
+                                ls.vorbis_hdr[2] = ls.cur_pkt;
+                                if (!ls.vorbis_hdr[0].empty() && !ls.vorbis_hdr[1].empty()) {
+                                    // Pack 3 Vorbis headers with standard Xiph 0x02 lacing (matching MKV A_VORBIS)
+                                    std::vector<uint8_t> ex;
+                                    ex.push_back(2u);
+                                    for (int h = 0; h < 2; ++h) {
+                                        size_t rem = ls.vorbis_hdr[h].size();
+                                        while (rem >= 255u) { ex.push_back(255u); rem -= 255u; }
+                                        ex.push_back(static_cast<uint8_t>(rem));
+                                    }
+                                    for (int h = 0; h < 3; ++h) {
+                                        ex.insert(ex.end(), ls.vorbis_hdr[h].begin(), ls.vorbis_hdr[h].end());
+                                    }
+                                    st.extradata = std::move(ex);
+                                }
+                            }
+                        }
                         const bool is_flac_audio = (ls.cur_pkt.size() >= 2 && ls.cur_pkt[0] == 0xFF && (ls.cur_pkt[1] & 0xFCu) == 0xF8u);
                         bool is_meta = (st.codec == CodecId::Opus && ls.cur_pkt.size() >= 8 && std::memcmp(ls.cur_pkt.data(), "OpusTags", 8) == 0) ||
                                        (st.codec == CodecId::Vorbis && !ls.cur_pkt.empty() && (ls.cur_pkt[0] == 3 || ls.cur_pkt[0] == 5)) ||
@@ -1958,6 +2018,630 @@ public:
     }
 };
 
+// ============================================================================
+// 12. MPEG-1/2/2.5 Layer III (.mp3) Elementary Stream Demuxer
+// ============================================================================
+class Mp3Demuxer final : public IndexedDemuxer {
+public:
+    ContainerId container() const override { return ContainerId::Mp3; }
+
+    bool open(const uint8_t* data, size_t size) override {
+        reset_index(data, size);
+        if (!data || size < 24) return false;
+
+        // Skip leading ID3v2 tag (with optional 10-byte footer)
+        size_t start = 0;
+        if (size >= 10 && std::memcmp(data, "ID3", 3) == 0 &&
+            (data[6] & 0x80u) == 0 && (data[7] & 0x80u) == 0 &&
+            (data[8] & 0x80u) == 0 && (data[9] & 0x80u) == 0) {
+            start = 10u + ((static_cast<size_t>(data[6]) << 21) | (static_cast<size_t>(data[7]) << 14) |
+                           (static_cast<size_t>(data[8]) << 7) | static_cast<size_t>(data[9])) +
+                    ((data[5] & 0x10u) ? 10u : 0u);
+        }
+        // Strip trailing 128-byte ID3v1 tag if present
+        size_t end = size;
+        if (end >= start + 128u && std::memcmp(data + end - 128u, "TAG", 3) == 0) {
+            end -= 128u;
+        }
+        if (start + 24u > end) return false;
+
+        static constexpr uint16_t kBr[2][16] = {
+            {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0},
+            {0,  8, 16, 24, 32, 40, 48, 56,  64,  80,  96, 112, 128, 144, 160, 0},
+        };
+        static constexpr uint32_t kSr[3][4] = {
+            {44100, 48000, 32000, 0},
+            {22050, 24000, 16000, 0},
+            {11025, 12000,  8000, 0},
+        };
+
+        auto parse_hdr = [&](size_t off, uint32_t& fbytes, uint32_t& sr, uint32_t& ch,
+                             uint32_t& spf, uint8_t& ver, bool& has_crc) -> bool {
+            if (off + 4u > end) return false;
+            const uint8_t* h = data + off;
+            if (h[0] != 0xFF || (h[1] & 0xE0u) != 0xE0u) return false;
+            const uint8_t vb = (h[1] >> 3) & 3u;
+            const uint8_t lb = (h[1] >> 1) & 3u;
+            const uint8_t bi = (h[2] >> 4) & 0x0Fu;
+            const uint8_t si = (h[2] >> 2) & 3u;
+            if (vb == 1u || lb != 1u || bi == 0u || bi == 15u || si == 3u) return false;
+            ver = (vb == 3u) ? 0u : ((vb == 2u) ? 1u : 2u);
+            sr = kSr[ver][si];
+            const uint32_t br = kBr[ver != 0u ? 1 : 0][bi];
+            if (!sr || !br) return false;
+            const uint32_t pad = (h[2] >> 1) & 1u;
+            has_crc = (h[1] & 1u) == 0u;
+            ch = (((h[3] >> 6) & 3u) == 3u) ? 1u : 2u;
+            spf = (ver == 0u) ? 1152u : 576u;
+            fbytes = ((ver == 0u ? 144000u : 72000u) * br) / sr + pad;
+            return fbytes >= 24u && fbytes <= end - off;
+        };
+
+        // Locate first valid Layer III frame (require back-to-back sync when multiple frames exist)
+        size_t p = start;
+        const size_t scan_lim = std::min(end, start + 4096u);
+        bool found = false;
+        while (p + 24u <= scan_lim) {
+            uint32_t fb = 0, sr = 0, ch = 0, spf = 0;
+            uint8_t ver = 0;
+            bool crc = false;
+            if (parse_hdr(p, fb, sr, ch, spf, ver, crc)) {
+                if (p + fb + 4u > end) { found = true; break; }
+                uint32_t fb2 = 0, sr2 = 0, ch2 = 0, spf2 = 0;
+                uint8_t ver2 = 0;
+                bool crc2 = false;
+                if (parse_hdr(p + fb, fb2, sr2, ch2, spf2, ver2, crc2) && sr2 == sr) {
+                    found = true;
+                    break;
+                }
+            }
+            ++p;
+        }
+        if (!found) return false;
+
+        StreamInfo st;
+        st.index = 0;
+        st.type = MediaType::Audio;
+        st.codec = CodecId::Mp3;
+
+        int64_t sample_pos = 0;
+        bool checked_vbr = false;
+        while (p + 4u <= end) {
+            uint32_t fb = 0, sr = 0, ch = 0, spf = 0;
+            uint8_t ver = 0;
+            bool crc = false;
+            if (!parse_hdr(p, fb, sr, ch, spf, ver, crc)) {
+                // Allow brief resync over padding bytes
+                ++p;
+                continue;
+            }
+            if (!checked_vbr) {
+                checked_vbr = true;
+                st.sample_rate = sr;
+                st.channels = ch;
+                st.time_base = {1, static_cast<int64_t>(sr)};
+                const size_t si_off = 4u + (crc ? 2u : 0u);
+                const size_t si_sz = (ver == 0u) ? (ch == 1u ? 17u : 32u) : (ch == 1u ? 9u : 17u);
+                const bool is_xing = (si_off + si_sz + 4u <= fb) &&
+                    (std::memcmp(data + p + si_off + si_sz, "Xing", 4) == 0 ||
+                     std::memcmp(data + p + si_off + si_sz, "Info", 4) == 0);
+                const bool is_vbri = (fb >= 40u && std::memcmp(data + p + 36u, "VBRI", 4) == 0);
+                if (is_xing || is_vbri) {
+                    p += fb;
+                    continue;
+                }
+            }
+            if (sr != st.sample_rate) break;
+            Entry en;
+            en.stream_index = 0;
+            en.offset = p;
+            en.size = fb;
+            en.pts_us = (sample_pos * 1000000LL) / st.sample_rate;
+            en.dts_us = en.pts_us;
+            en.duration_us = (static_cast<int64_t>(spf) * 1000000LL) / st.sample_rate;
+            en.keyframe = true;
+            index_.push_back(std::move(en));
+            sample_pos += spf;
+            p += fb;
+        }
+        if (index_.empty() || st.sample_rate == 0) return false;
+        duration_us_ = (sample_pos * 1000000LL) / st.sample_rate;
+        st.duration_us = duration_us_;
+        streams_.push_back(std::move(st));
+        return true;
+    }
+};
+
+// ============================================================================
+// 13. RIFF AVI Container Demuxer
+// ============================================================================
+class AviDemuxer final : public IndexedDemuxer {
+public:
+    ContainerId container() const override { return ContainerId::Avi; }
+
+    bool open(const uint8_t* data, size_t size) override {
+        reset_index(data, size);
+        if (!data || size < 32 || std::memcmp(data, "RIFF", 4) != 0 || std::memcmp(data + 8, "AVI ", 4) != 0)
+            return false;
+
+        struct AviTrack {
+            StreamInfo info;
+            uint32_t   scale = 1;
+            uint32_t   rate = 30;
+            uint32_t   sample_size = 0;
+            uint64_t   pos_units = 0; // frames for video/VBR, bytes for CBR audio
+            uint32_t   chunk_num = 0;
+        };
+        std::vector<AviTrack> tracks;
+        std::unordered_map<uint64_t, uint32_t> idx1_flags; // chunk offset relative to movi+4 (or absolute) -> flags
+        size_t movi_body = 0, movi_end = 0;
+
+        auto map_fourcc = [](const uint8_t f[4]) -> CodecId {
+            char u[4]{};
+            for (int i = 0; i < 4; ++i) {
+                char c = static_cast<char>(f[i]);
+                if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+                u[i] = c;
+            }
+            if (std::memcmp(u, "H264", 4) == 0 || std::memcmp(u, "AVC1", 4) == 0 || std::memcmp(u, "X264", 4) == 0)
+                return CodecId::H264;
+            if (std::memcmp(u, "HEVC", 4) == 0 || std::memcmp(u, "HVC1", 4) == 0) return CodecId::Hevc;
+            if (std::memcmp(u, "VP80", 4) == 0) return CodecId::Vp8;
+            if (std::memcmp(u, "VP90", 4) == 0) return CodecId::Vp9;
+            if (std::memcmp(u, "AV01", 4) == 0) return CodecId::Av1;
+            if (std::memcmp(u, "MJPG", 4) == 0 || std::memcmp(u, "JPEG", 4) == 0) return CodecId::Mjpeg;
+            if (std::memcmp(u, "IV41", 4) == 0) return CodecId::Indeo4;
+            if (std::memcmp(u, "XVID", 4) == 0 || std::memcmp(u, "DIVX", 4) == 0 ||
+                std::memcmp(u, "DX50", 4) == 0 || std::memcmp(u, "MP4V", 4) == 0 ||
+                std::memcmp(u, "FMP4", 4) == 0 || std::memcmp(u, "3IV2", 4) == 0)
+                return CodecId::Mpeg4;
+            if (std::memcmp(u, "MPG2", 4) == 0 || std::memcmp(u, "MPEG", 4) == 0 || std::memcmp(u, "M2V1", 4) == 0)
+                return CodecId::Mpeg2;
+            if (std::memcmp(u, "WVC1", 4) == 0 || std::memcmp(u, "WMV3", 4) == 0) return CodecId::Vc1;
+            if (std::memcmp(u, "YUY2", 4) == 0) return CodecId::RawYuy2;
+            if (std::memcmp(u, "I420", 4) == 0 || std::memcmp(u, "IYUV", 4) == 0) return CodecId::RawYuv420p;
+            if (std::memcmp(u, "NV12", 4) == 0) return CodecId::RawNv12;
+            return CodecId::Unknown;
+        };
+
+        auto parse_strl = [&](size_t b, size_t e) {
+            AviTrack tr;
+            tr.info.index = static_cast<uint32_t>(tracks.size());
+            size_t p = b;
+            while (p + 8 <= e) {
+                const uint32_t csz = abi::rd_le32(data + p + 4);
+                const size_t body = p + 8;
+                const size_t avail = std::min<size_t>(csz, e - body);
+                if (std::memcmp(data + p, "strh", 4) == 0 && avail >= 48) {
+                    if (std::memcmp(data + body, "vids", 4) == 0) {
+                        tr.info.type = MediaType::Video;
+                        tr.info.codec = map_fourcc(data + body + 4);
+                    } else if (std::memcmp(data + body, "auds", 4) == 0) {
+                        tr.info.type = MediaType::Audio;
+                    }
+                    tr.scale = abi::rd_le32(data + body + 20);
+                    tr.rate = abi::rd_le32(data + body + 24);
+                    tr.sample_size = abi::rd_le32(data + body + 44);
+                    if (tr.scale == 0) tr.scale = 1;
+                    if (tr.rate == 0) tr.rate = 1;
+                    if (tr.info.type == MediaType::Video) {
+                        tr.info.fps = {static_cast<int64_t>(tr.rate), static_cast<int64_t>(tr.scale)};
+                        tr.info.time_base = {static_cast<int64_t>(tr.scale), static_cast<int64_t>(tr.rate)};
+                    }
+                } else if (std::memcmp(data + p, "strf", 4) == 0) {
+                    if (tr.info.type == MediaType::Video && avail >= 40) {
+                        tr.info.width = abi::rd_le32(data + body + 4);
+                        const int32_t bh = static_cast<int32_t>(abi::rd_le32(data + body + 8));
+                        tr.info.height = static_cast<uint32_t>(bh < 0 ? -bh : bh);
+                        const CodecId fc = map_fourcc(data + body + 16);
+                        if (fc != CodecId::Unknown) tr.info.codec = fc;
+                        else if (abi::rd_le32(data + body + 16) == 0u) {
+                            const uint16_t bpp = abi::rd_le16(data + body + 14);
+                            if (bpp == 24) tr.info.codec = CodecId::RawBgr24;
+                            else if (bpp == 32) tr.info.codec = CodecId::RawBgra8;
+                        }
+                        if (avail > 40) tr.info.extradata.assign(data + body + 40, data + body + avail);
+                    } else if (tr.info.type == MediaType::Audio && avail >= 16) {
+                        uint16_t fmt = abi::rd_le16(data + body);
+                        tr.info.channels = abi::rd_le16(data + body + 2);
+                        tr.info.sample_rate = abi::rd_le32(data + body + 4);
+                        tr.info.block_align = abi::rd_le16(data + body + 12);
+                        tr.info.bits_per_sample = abi::rd_le16(data + body + 14);
+                        if (fmt == 0xFFFEu && avail >= 40) fmt = abi::rd_le16(data + body + 24);
+                        if (fmt == 1u) {
+                            if (tr.info.bits_per_sample == 8) tr.info.codec = CodecId::PcmU8;
+                            else if (tr.info.bits_per_sample == 16) tr.info.codec = CodecId::PcmS16LE;
+                            else if (tr.info.bits_per_sample == 24) tr.info.codec = CodecId::PcmS24LE;
+                            else if (tr.info.bits_per_sample == 32) tr.info.codec = CodecId::PcmS32LE;
+                        } else if (fmt == 3u) {
+                            tr.info.codec = (tr.info.bits_per_sample == 64) ? CodecId::PcmF64LE : CodecId::PcmF32LE;
+                        } else if (fmt == 6u) {
+                            tr.info.codec = CodecId::PcmAlaw;
+                        } else if (fmt == 7u) {
+                            tr.info.codec = CodecId::PcmMulaw;
+                        } else if (fmt == 0x0011u) {
+                            tr.info.codec = CodecId::AdpcmImaWav;
+                        } else if (fmt == 0x0055u) {
+                            tr.info.codec = CodecId::Mp3;
+                        } else if (fmt == 0x00FFu || fmt == 0x706Du) {
+                            tr.info.codec = CodecId::Aac;
+                        }
+                        if (tr.info.sample_rate > 0) tr.info.time_base = {1, static_cast<int64_t>(tr.info.sample_rate)};
+                        if (avail >= 18) {
+                            const uint16_t cb = abi::rd_le16(data + body + 16);
+                            if (cb > 0 && 18u + cb <= avail)
+                                tr.info.extradata.assign(data + body + 18, data + body + 18 + cb);
+                        }
+                    }
+                } else if (std::memcmp(data + p, "strd", 4) == 0 && tr.info.extradata.empty() && avail > 0) {
+                    tr.info.extradata.assign(data + body, data + body + avail);
+                }
+                p = body + avail + (avail & 1u);
+            }
+            tracks.push_back(std::move(tr));
+        };
+
+        // Parse top-level RIFF AVI chunks
+        size_t p = 12;
+        while (p + 8 <= size) {
+            const uint32_t csz = abi::rd_le32(data + p + 4);
+            const size_t body = p + 8;
+            const size_t avail = std::min<size_t>(csz, size - body);
+            if (std::memcmp(data + p, "LIST", 4) == 0 && avail >= 4) {
+                if (std::memcmp(data + body, "hdrl", 4) == 0) {
+                    size_t hp = body + 4;
+                    const size_t he = body + avail;
+                    while (hp + 8 <= he) {
+                        const uint32_t hsz = abi::rd_le32(data + hp + 4);
+                        const size_t hbody = hp + 8;
+                        const size_t havail = std::min<size_t>(hsz, he - hbody);
+                        if (std::memcmp(data + hp, "LIST", 4) == 0 && havail >= 4 &&
+                            std::memcmp(data + hbody, "strl", 4) == 0) {
+                            parse_strl(hbody + 4, hbody + havail);
+                        }
+                        hp = hbody + havail + (havail & 1u);
+                    }
+                } else if (std::memcmp(data + body, "movi", 4) == 0) {
+                    movi_body = body + 4;
+                    movi_end = body + avail;
+                }
+            } else if (std::memcmp(data + p, "idx1", 4) == 0) {
+                for (size_t ip = body; ip + 16 <= body + avail; ip += 16) {
+                    const uint32_t flags = abi::rd_le32(data + ip + 4);
+                    const uint32_t off = abi::rd_le32(data + ip + 8);
+                    idx1_flags[off] = flags;
+                }
+            }
+            p = body + avail + (avail & 1u);
+        }
+        if (tracks.empty() || movi_body >= movi_end) return false;
+
+        auto hex_digit = [](uint8_t c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+
+        auto scan_movi = [&](auto&& self, size_t b, size_t e) -> void {
+            size_t mp = b;
+            while (mp + 8 <= e) {
+                const uint32_t csz = abi::rd_le32(data + mp + 4);
+                const size_t body = mp + 8;
+                const size_t avail = std::min<size_t>(csz, e - body);
+                if (std::memcmp(data + mp, "LIST", 4) == 0 && avail >= 4 &&
+                    std::memcmp(data + body, "rec ", 4) == 0) {
+                    self(self, body + 4, body + avail);
+                } else {
+                    const int d0 = hex_digit(data[mp]);
+                    const int d1 = hex_digit(data[mp + 1]);
+                    const uint8_t t0 = data[mp + 2], t1 = data[mp + 3];
+                    const bool is_media = (t0 == 'd' && (t1 == 'c' || t1 == 'b')) ||
+                                          (t0 == 'w' && t1 == 'b');
+                    if (d0 >= 0 && d1 >= 0 && is_media && avail > 0) {
+                        const uint32_t tidx = static_cast<uint32_t>(d0 * 16 + d1);
+                        if (tidx < tracks.size()) {
+                            auto& tr = tracks[tidx];
+                            Entry en;
+                            en.stream_index = tidx;
+                            en.offset = body;
+                            en.size = avail;
+                            const Rational tb{static_cast<int64_t>(tr.scale), static_cast<int64_t>(tr.rate)};
+                            if (tr.info.type == MediaType::Video) {
+                                en.pts_us = tb.to_us(static_cast<int64_t>(tr.pos_units));
+                                en.dts_us = en.pts_us;
+                                en.duration_us = tb.to_us(1);
+                                ++tr.pos_units;
+                            } else {
+                                if (tr.sample_size > 0) {
+                                    en.pts_us = tb.to_us(static_cast<int64_t>(tr.pos_units / tr.sample_size));
+                                    en.duration_us = tb.to_us(static_cast<int64_t>(avail / tr.sample_size));
+                                    tr.pos_units += avail;
+                                } else if (tr.info.sample_rate > 0 && tr.info.block_align > 0 &&
+                                           tr.info.codec != CodecId::Mp3 && tr.info.codec != CodecId::Aac) {
+                                    const Rational atb{1, static_cast<int64_t>(tr.info.sample_rate)};
+                                    en.pts_us = atb.to_us(static_cast<int64_t>(tr.pos_units / tr.info.block_align));
+                                    en.duration_us = atb.to_us(static_cast<int64_t>(avail / tr.info.block_align));
+                                    tr.pos_units += avail;
+                                } else {
+                                    en.pts_us = tb.to_us(static_cast<int64_t>(tr.pos_units));
+                                    en.duration_us = tb.to_us(1);
+                                    ++tr.pos_units;
+                                }
+                                en.dts_us = en.pts_us;
+                            }
+                            bool kf = (tr.info.type == MediaType::Audio || tr.chunk_num == 0);
+                            if (!idx1_flags.empty()) {
+                                const uint64_t rel_off = mp - (movi_body - 4u);
+                                auto it = idx1_flags.find(rel_off);
+                                if (it == idx1_flags.end()) it = idx1_flags.find(mp);
+                                if (it != idx1_flags.end()) kf = (it->second & 0x10u) != 0u;
+                            }
+                            en.keyframe = kf;
+                            duration_us_ = std::max(duration_us_, en.pts_us + en.duration_us);
+                            index_.push_back(std::move(en));
+                            ++tr.chunk_num;
+                        }
+                    }
+                }
+                mp = body + avail + (avail & 1u);
+            }
+        };
+        scan_movi(scan_movi, movi_body, movi_end);
+        if (index_.empty()) return false;
+        for (auto& tr : tracks) {
+            tr.info.duration_us = duration_us_;
+            streams_.push_back(std::move(tr.info));
+        }
+        return true;
+    }
+};
+
+// ============================================================================
+// 14. MPEG-2 Transport Stream (.ts / .m2ts) Demuxer
+// ============================================================================
+class MpegTsDemuxer final : public IndexedDemuxer {
+public:
+    ContainerId container() const override { return ContainerId::MpegTs; }
+
+    bool open(const uint8_t* data, size_t size) override {
+        reset_index(data, size);
+        if (!data || size < 377) return false;
+
+        size_t pkt_stride = 0;
+        size_t sync_off = 0;
+        if (data[0] == 0x47 && data[188] == 0x47 && (size < 377 || data[376] == 0x47)) {
+            pkt_stride = 188;
+            sync_off = 0;
+        } else if (size >= 389 && data[4] == 0x47 && data[196] == 0x47 && data[388] == 0x47) {
+            pkt_stride = 192;
+            sync_off = 4;
+        } else {
+            return false;
+        }
+
+        uint16_t pmt_pid = 0xFFFFu;
+        struct PesState {
+            uint32_t stream_index = 0;
+            bool     active = false;
+            int64_t  pts_us = kNoPts;
+            int64_t  dts_us = kNoPts;
+            bool     random_access = false;
+            std::vector<uint8_t> buf;
+        };
+        std::unordered_map<uint16_t, PesState> pid_map;
+
+        auto read_pts33 = [](const uint8_t* b) -> int64_t {
+            const uint64_t p = (static_cast<uint64_t>(b[0] & 0x0Eu) << 29) |
+                               (static_cast<uint64_t>(b[1]) << 22) |
+                               (static_cast<uint64_t>(b[2] & 0xFEu) << 14) |
+                               (static_cast<uint64_t>(b[3]) << 7) |
+                               (static_cast<uint64_t>(b[4]) >> 1);
+            return static_cast<int64_t>((p * 100ULL) / 9ULL); // 90 kHz -> microseconds
+        };
+
+        auto flush_pes = [&](PesState& ps) {
+            if (!ps.active || ps.buf.empty()) { ps.buf.clear(); ps.active = false; return; }
+            Entry en;
+            en.stream_index = ps.stream_index;
+            en.pts_us = ps.pts_us;
+            en.dts_us = (ps.dts_us != kNoPts) ? ps.dts_us : ps.pts_us;
+            en.keyframe = ps.random_access || (streams_[ps.stream_index].type == MediaType::Audio);
+            en.inline_data = std::move(ps.buf);
+            ps.buf.clear();
+            ps.active = false;
+
+            // Probe audio stream parameters from first audio packet if not yet known
+            auto& st = streams_[ps.stream_index];
+            if (st.type == MediaType::Audio && st.sample_rate == 0 && en.inline_data.size() >= 7) {
+                const uint8_t* d = en.inline_data.data();
+                if (st.codec == CodecId::Aac && d[0] == 0xFF && (d[1] & 0xF6u) == 0xF0u) {
+                    static constexpr uint32_t kAacSr[13] = {
+                        96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350
+                    };
+                    const uint8_t si = (d[2] >> 2) & 0x0Fu;
+                    const uint8_t cc = static_cast<uint8_t>(((d[2] & 1u) << 2) | ((d[3] >> 6) & 3u));
+                    if (si < 13) {
+                        st.sample_rate = kAacSr[si];
+                        st.channels = (cc == 7u) ? 8u : (cc ? cc : 2u);
+                    }
+                } else if (st.codec == CodecId::Mp3 && d[0] == 0xFF && (d[1] & 0xE0u) == 0xE0u) {
+                    static constexpr uint32_t kMp3Sr[3][4] = {
+                        {44100,48000,32000,0},{22050,24000,16000,0},{11025,12000,8000,0}
+                    };
+                    const uint8_t vb = (d[1] >> 3) & 3u;
+                    const uint8_t si = (d[2] >> 2) & 3u;
+                    if (vb != 1u && si < 3u) {
+                        const uint8_t v = (vb == 3u) ? 0u : ((vb == 2u) ? 1u : 2u);
+                        st.sample_rate = kMp3Sr[v][si];
+                        st.channels = (((d[3] >> 6) & 3u) == 3u) ? 1u : 2u;
+                    }
+                }
+            }
+            // Split concatenated ADTS AAC frames within a single PES payload so every packet is 1 AU
+            if (st.codec == CodecId::Aac && en.inline_data.size() >= 7 &&
+                en.inline_data[0] == 0xFF && (en.inline_data[1] & 0xF6u) == 0xF0u) {
+                const uint32_t sr = st.sample_rate ? st.sample_rate : 48000u;
+                const int64_t frame_dur = (1024LL * 1000000LL) / sr;
+                size_t ap = 0;
+                int64_t fidx = 0;
+                bool emitted = false;
+                while (ap + 7u <= en.inline_data.size()) {
+                    const uint8_t* ad = en.inline_data.data() + ap;
+                    if (ad[0] != 0xFF || (ad[1] & 0xF6u) != 0xF0u) break;
+                    const size_t min_h = (ad[1] & 1u) ? 7u : 9u;
+                    const size_t flen = ((static_cast<size_t>(ad[3] & 0x03u) << 11) |
+                                         (static_cast<size_t>(ad[4]) << 3) |
+                                         static_cast<size_t>((ad[5] >> 5) & 0x07u));
+                    if (flen < min_h || flen > en.inline_data.size() - ap) break;
+                    Entry sub;
+                    sub.stream_index = en.stream_index;
+                    sub.pts_us = (en.pts_us != kNoPts) ? (en.pts_us + fidx * frame_dur) : kNoPts;
+                    sub.dts_us = sub.pts_us;
+                    sub.duration_us = frame_dur;
+                    sub.keyframe = true;
+                    sub.inline_data.assign(ad, ad + flen);
+                    index_.push_back(std::move(sub));
+                    ap += flen;
+                    ++fidx;
+                    emitted = true;
+                }
+                if (emitted) return;
+            }
+            index_.push_back(std::move(en));
+        };
+
+        auto map_ts_stream = [](uint8_t stype, MediaType& mt, CodecId& cid) -> bool {
+            switch (stype) {
+            case 0x01: case 0x02: mt = MediaType::Video; cid = CodecId::Mpeg2; return true;
+            case 0x03: case 0x04: mt = MediaType::Audio; cid = CodecId::Mp3;   return true;
+            case 0x0F:            mt = MediaType::Audio; cid = CodecId::Aac;   return true;
+            case 0x10:            mt = MediaType::Video; cid = CodecId::Mpeg4; return true;
+            case 0x1B:            mt = MediaType::Video; cid = CodecId::H264;  return true;
+            case 0x24:            mt = MediaType::Video; cid = CodecId::Hevc;  return true;
+            case 0xEA:            mt = MediaType::Video; cid = CodecId::Vc1;   return true;
+            default: return false;
+            }
+        };
+
+        for (size_t off = 0; off + pkt_stride <= size; off += pkt_stride) {
+            const uint8_t* pkt = data + off + sync_off;
+            if (pkt[0] != 0x47) continue;
+            const bool pusi = (pkt[1] & 0x40u) != 0u;
+            const uint16_t pid = static_cast<uint16_t>(((pkt[1] & 0x1Fu) << 8) | pkt[2]);
+            const uint8_t afc = (pkt[3] >> 4) & 3u;
+            if (afc == 0u || afc == 2u) continue; // no payload
+
+            size_t pos = 4;
+            bool rai = false;
+            if (afc == 3u) {
+                const uint8_t afl = pkt[4];
+                if (afl >= 1u && pos + 1u < 188u) rai = (pkt[5] & 0x40u) != 0u;
+                pos += 1u + afl;
+                if (pos >= 188u) continue;
+            }
+
+            if (pid == 0x0000u && pusi) { // PAT
+                const uint8_t ptr = pkt[pos++];
+                pos += ptr;
+                if (pos + 8u > 188u || pkt[pos] != 0x00u) continue;
+                const uint16_t slen = static_cast<uint16_t>(((pkt[pos + 1] & 0x0Fu) << 8) | pkt[pos + 2]);
+                const size_t send = std::min<size_t>(188u, pos + 3u + slen);
+                if (send < pos + 12u) continue;
+                for (size_t sp = pos + 8u; sp + 4u <= send - 4u; sp += 4u) {
+                    const uint16_t prog = abi::rd_be16(pkt + sp);
+                    const uint16_t epid = static_cast<uint16_t>(((pkt[sp + 2] & 0x1Fu) << 8) | pkt[sp + 3]);
+                    if (prog != 0u && pmt_pid == 0xFFFFu) {
+                        pmt_pid = epid;
+                        break;
+                    }
+                }
+            } else if (pid == pmt_pid && pusi) { // PMT
+                const uint8_t ptr = pkt[pos++];
+                pos += ptr;
+                if (pos + 12u > 188u || pkt[pos] != 0x02u) continue;
+                const uint16_t slen = static_cast<uint16_t>(((pkt[pos + 1] & 0x0Fu) << 8) | pkt[pos + 2]);
+                const size_t send = std::min<size_t>(188u, pos + 3u + slen);
+                if (send < pos + 16u) continue;
+                const uint16_t pilen = static_cast<uint16_t>(((pkt[pos + 10] & 0x0Fu) << 8) | pkt[pos + 11]);
+                size_t sp = pos + 12u + pilen;
+                while (sp + 5u <= send - 4u) {
+                    const uint8_t stype = pkt[sp];
+                    const uint16_t epid = static_cast<uint16_t>(((pkt[sp + 1] & 0x1Fu) << 8) | pkt[sp + 2]);
+                    const uint16_t eslen = static_cast<uint16_t>(((pkt[sp + 3] & 0x0Fu) << 8) | pkt[sp + 4]);
+                    sp += 5u + eslen;
+                    if (pid_map.find(epid) == pid_map.end()) {
+                        MediaType mt = MediaType::Unknown;
+                        CodecId cid = CodecId::Unknown;
+                        if (map_ts_stream(stype, mt, cid)) {
+                            StreamInfo st;
+                            st.index = static_cast<uint32_t>(streams_.size());
+                            st.track_id = epid;
+                            st.type = mt;
+                            st.codec = cid;
+                            st.time_base = {1, 90000};
+                            streams_.push_back(std::move(st));
+                            PesState ps{};
+                            ps.stream_index = streams_.back().index;
+                            pid_map.emplace(epid, std::move(ps));
+                        }
+                    }
+                }
+            } else {
+                auto it = pid_map.find(pid);
+                if (it == pid_map.end()) continue;
+                auto& ps = it->second;
+                if (pusi) {
+                    flush_pes(ps);
+                    // Parse PES packet start code 00 00 01 <stream_id>
+                    if (pos + 9u <= 188u && pkt[pos] == 0x00 && pkt[pos + 1] == 0x00 && pkt[pos + 2] == 0x01) {
+                        const uint8_t pts_dts = (pkt[pos + 7] >> 6) & 3u;
+                        const uint8_t hlen = pkt[pos + 8];
+                        ps.pts_us = kNoPts;
+                        ps.dts_us = kNoPts;
+                        if ((pts_dts == 2u || pts_dts == 3u) && pos + 14u <= 188u) {
+                            ps.pts_us = read_pts33(pkt + pos + 9u);
+                        }
+                        if (pts_dts == 3u && pos + 19u <= 188u) {
+                            ps.dts_us = read_pts33(pkt + pos + 14u);
+                        }
+                        const size_t hdr_total = 9u + hlen;
+                        if (pos + hdr_total <= 188u) {
+                            pos += hdr_total;
+                            ps.active = true;
+                            ps.random_access = rai;
+                            if (pos < 188u) ps.buf.insert(ps.buf.end(), pkt + pos, pkt + 188u);
+                        }
+                    }
+                } else if (ps.active && pos < 188u) {
+                    if (ps.buf.size() < 4u * 1024u * 1024u) {
+                        ps.buf.insert(ps.buf.end(), pkt + pos, pkt + 188u);
+                    }
+                }
+            }
+        }
+        for (auto& kv : pid_map) flush_pes(kv.second);
+        if (streams_.empty() || index_.empty()) return false;
+
+        int64_t min_pts = INT64_MAX, max_pts = INT64_MIN;
+        for (const auto& en : index_) {
+            if (en.pts_us != kNoPts) {
+                if (en.pts_us < min_pts) min_pts = en.pts_us;
+                if (en.pts_us > max_pts) max_pts = en.pts_us;
+            }
+        }
+        if (min_pts != INT64_MAX) {
+            for (auto& en : index_) {
+                if (en.pts_us != kNoPts) en.pts_us -= min_pts;
+                if (en.dts_us != kNoPts) en.dts_us -= min_pts;
+            }
+            duration_us_ = (max_pts > min_pts) ? (max_pts - min_pts) : 0;
+        }
+        for (auto& st : streams_) st.duration_us = duration_us_;
+        return true;
+    }
+};
+
 // Generic factory: auto-detects container and opens the matching demuxer.
 inline std::unique_ptr<Demuxer> open_demuxer(const uint8_t* data, size_t size) {
     std::unique_ptr<Demuxer> d;
@@ -1971,6 +2655,9 @@ inline std::unique_ptr<Demuxer> open_demuxer(const uint8_t* data, size_t size) {
     case ContainerId::Ivf:    d = std::make_unique<IvfDemuxer>(); break;
     case ContainerId::Flac:   d = std::make_unique<FlacDemuxer>(); break;
     case ContainerId::Adts:   d = std::make_unique<AdtsDemuxer>(); break;
+    case ContainerId::Mp3:    d = std::make_unique<Mp3Demuxer>(); break;
+    case ContainerId::Avi:    d = std::make_unique<AviDemuxer>(); break;
+    case ContainerId::MpegTs: d = std::make_unique<MpegTsDemuxer>(); break;
     case ContainerId::Mjpeg:  d = std::make_unique<MjpegDemuxer>(); break;
     case ContainerId::AnnexB: d = std::make_unique<AnnexBDemuxer>(); break;
     default: return nullptr;

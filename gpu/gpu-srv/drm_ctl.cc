@@ -939,8 +939,18 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             op == abi::DrmOp::kHevcSubmit ? abi::kVideoAllowP010 :
             op == abi::DrmOp::kAv1Submit ? (abi::kVideoAllowP010 | abi::kVideoAllowMono) : 0u;
         if (!dev->video) resp.status = abi::kErrNotImpl;
-        else if (file_lost(dev, cctx)) resp.status = abi::kErrReset;
         else if (req.flags & ~allowed_flags) resp.status = abi::kErrInval;
+        else if (!req.cs_shm_id && !req.cs_bytes) {
+            const unsigned slots =
+                op == abi::DrmOp::kJpegSubmit ? dev->video->jpeg_slots :
+                op == abi::DrmOp::kHevcSubmit ? dev->video->hevc_slots :
+                op == abi::DrmOp::kAv1Submit ? dev->video->av1_slots :
+                op == abi::DrmOp::kMpeg2Submit ? dev->video->mpeg2_slots :
+                op == abi::DrmOp::kMpeg4Submit ? dev->video->mpeg4_slots :
+                op == abi::DrmOp::kVc1Submit ? dev->video->vc1_slots : dev->video->h264_slots;
+            resp.handle = slots;
+            resp.status = slots ? 0 : abi::kErrNotImpl;
+        } else if (file_lost(dev, cctx)) resp.status = abi::kErrReset;
         else if (auto* data = client_data(ring, cctx, req, req.cs_bytes, resp.status)) {
             gpu::video::Result result{};
             resp.status = dev->video->decode(&cctx, data, req.cs_bytes, result,

@@ -50,7 +50,8 @@ void Encoder::close() {
 int Decoder::open(Codec codec) {
     close();
     if (!drm_.open()) return fail(abi::kErrIo);
-    uint32_t cap;
+    uint32_t cap = 0;
+    bool probe_op = false;
     switch (codec) {
     case Codec::H264: cap = abi::kDrmCapH264; op_ = abi::DrmOp::kH264Submit; break;
     case Codec::Jpeg: cap = abi::kDrmCapJpeg; op_ = abi::DrmOp::kJpegSubmit; break;
@@ -65,9 +66,19 @@ int Decoder::open(Codec codec) {
         if (drm_.caps & abi::kDrmCapAv1P010) flags_ |= abi::kVideoAllowP010;
         if (drm_.caps & abi::kDrmCapAv1Mono) flags_ |= abi::kVideoAllowMono;
         break;
+    case Codec::Mpeg2: op_ = abi::DrmOp::kMpeg2Submit; probe_op = true; break;
+    case Codec::Mpeg4: op_ = abi::DrmOp::kMpeg4Submit; probe_op = true; break;
+    case Codec::Vc1:   op_ = abi::DrmOp::kVc1Submit;   probe_op = true; break;
     default: return fail(abi::kErrInval);
     }
-    if (!(drm_.caps & cap)) return fail(abi::kErrNotImpl);
+    if (probe_op) {
+        abi::DrmReq q{};
+        q.op = uint32_t(op_);
+        abi::DrmResp r{};
+        if (int rc = drm_.call(q, r)) return fail(rc);
+    } else if (!(drm_.caps & cap)) {
+        return fail(abi::kErrNotImpl);
+    }
     if (!allocate(input_, capacity + prefix)) return fail(abi::kErrNoMem);
     return 0;
 }

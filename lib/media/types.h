@@ -37,6 +37,8 @@ enum class ContainerId : uint8_t {
     Flac,     // Native FLAC stream ("fLaC")
     Adts,     // Raw ADTS AAC elementary stream
     Mp3,      // MPEG Audio elementary stream
+    Avi,      // RIFF AVI container
+    MpegTs,   // MPEG-2 Transport Stream (188/192-byte packets)
     AnnexB,   // Raw H.264 / H.265 Annex-B elementary stream
     Mjpeg,    // Concatenated JPEG frames
 };
@@ -78,6 +80,9 @@ enum class CodecId : uint16_t {
     Av1,
     H264,
     Hevc,
+    Mpeg2,
+    Mpeg4,
+    Vc1,
     Theora,
     Indeo4,
     // Image codecs
@@ -465,6 +470,9 @@ inline const char* codec_name(CodecId id) {
     case CodecId::Av1:         return "av1";
     case CodecId::H264:        return "h264";
     case CodecId::Hevc:        return "hevc";
+    case CodecId::Mpeg2:       return "mpeg2";
+    case CodecId::Mpeg4:       return "mpeg4";
+    case CodecId::Vc1:         return "vc1";
     case CodecId::Theora:      return "theora";
     case CodecId::Indeo4:      return "indeo4";
     case CodecId::Png:         return "png";
@@ -491,6 +499,8 @@ inline const char* container_name(ContainerId id) {
     case ContainerId::Flac:   return "flac";
     case ContainerId::Adts:   return "adts";
     case ContainerId::Mp3:    return "mp3";
+    case ContainerId::Avi:    return "avi";
+    case ContainerId::MpegTs: return "mpegts";
     case ContainerId::AnnexB: return "annexb";
     case ContainerId::Mjpeg:  return "mjpeg";
     default:                  return "unknown";
