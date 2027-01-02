@@ -303,7 +303,20 @@ public:
         bool     primary_written = false;
         uint32_t ref_count = 1;
     };
+    bool dib_rgb565(uint32_t bmi);
     struct GdiBitmap {
+        bool rgb565 = false; // 16-bit BI_RGB defaults to RGB555
+        uint32_t unpack16(uint16_t pixel) const {
+            const uint32_t r = (pixel >> (rgb565 ? 11 : 10)) & 31u;
+            const uint32_t g = (pixel >> 5) & (rgb565 ? 63u : 31u);
+            const uint32_t b = pixel & 31u;
+            const uint32_t green = rgb565 ? (g << 2) | (g >> 4) : (g << 3) | (g >> 2);
+            return (((r << 3) | (r >> 2)) << 16) | (green << 8) | (b << 3) | (b >> 2);
+        }
+        uint16_t pack16(uint8_t r, uint8_t g, uint8_t b) const {
+            return static_cast<uint16_t>(((r >> 3) << (rgb565 ? 11 : 10)) | ((g >> (rgb565 ? 2 : 3)) << 5) | (b >> 3));
+        }
+
         std::unique_ptr<MovieOverlay> movie_overlay;
         uint32_t movie_width = 0, movie_height = 0; // decompression target before clipping to WinG storage
         uint32_t bits_va = 0;
