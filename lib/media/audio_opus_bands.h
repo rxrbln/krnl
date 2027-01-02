@@ -21,12 +21,15 @@ inline constexpr int width(int band) { return kEdges[band + 1] - kEdges[band]; }
 struct Allocation {
     int cap[kBands], boost[kBands], shape[kBands], fine[kBands];
     bool late[kBands]; // the fine energy comes last for spare bits
-    int coded, intensity, balance;
+    // Set by an encoder before as what it wants, coded as the number of bands of the last frame
+    int coded, intensity;
     bool dual;
+    int balance;
 };
 
 // Section 4.3.3. bits: what is left for everything after this, 1/8 bits; cap and boost are set.
-inline void allocate(RangeDecoder& rd, Allocation& a, int start, int end, int lm, int channels, int trim, int bits) {
+template<class Coder>
+void allocate(Coder& coder, Allocation& a, int start, int end, int lm, int channels, int trim, int bits) {
     const int floor = channels << 3;
     bits = std::max(bits, 0);
     const int skip_reserve = bits >= 8 ? 8 : 0;
@@ -98,7 +101,9 @@ inline void allocate(RangeDecoder& rd, Allocation& a, int start, int end, int lm
         const int rest = std::max(left - span * each - (kEdges[b] - kEdges[start]), 0);
         int got = shape[b] + each * width(b) + rest;
         if (got >= std::max(threshold[b], floor + 8)) {
-            if (rd.bit_logp(1)) break;
+            // An encoder keeps a band with enough bits, the more readily if the last frame had it.
+            const bool enough = coded <= start + 2 || got > (b < a.coded ? 7 : 9) * width(b) << lm << 3 >> 4;
+            if (coder.bit_logp(1, enough)) break;
             used += 8;
             got -= 8;
         }
@@ -110,9 +115,9 @@ inline void allocate(RangeDecoder& rd, Allocation& a, int start, int end, int lm
     }
     a.coded = coded;
 
-    a.intensity = intensity_reserve ? start + int(rd.uint(uint32_t(coded + 1 - start))) : 0;
+    a.intensity = intensity_reserve ? start + int(coder.uint(uint32_t(coded + 1 - start), uint32_t(std::clamp(a.intensity, start, coded) - start))) : 0;
     if (a.intensity <= start) bits += dual_reserve, dual_reserve = 0;
-    a.dual = dual_reserve && rd.bit_logp(1);
+    a.dual = dual_reserve && coder.bit_logp(1, a.dual);
 
     const int span = kEdges[coded] - kEdges[start];
     int left = bits - used;
@@ -178,8 +183,10 @@ inline void normalize(float* x, int n, float gain) {
     for (int i = 0; i < n; i++) x[i] *= g;
 }
 
-// Shapes of the bands of one frame
-class BandDecoder {
+// Shapes of the bands of one frame. An encoder gets them normalised in x, where they are changed, and needs no folding.
+template<class Coder> class BandCoder {
+    static constexpr bool kEncodes = Coder::kEncodes;
+
 public:
     struct Frame {
         int start, end, lm;
@@ -188,18 +195,19 @@ public:
         const int* tf; // change of the time/frequency resolution
         int bits;      // of the frame, 1/8 bits
         bool mono;     // output: channels of opposite signs would cancel each other (RFC 8251, section 10)
+        const float (*level)[kBands] = nullptr; // for an encoder: amplitude of the bands
     };
 
     // x[c] + (kEdges[band] << lm) gets a vector of norm 1 for each channel and band, masks[c][band] the blocks that are not 0.
-    void decode(RangeDecoder& rd, const Frame& f, const Allocation& a, int channels, float* const x[2],
+    void run(Coder& coder, const Frame& f, const Allocation& a, int channels, float* const x[2],
                 uint8_t (*masks)[kBands], uint32_t& seed) {
-        rd_ = &rd, seed_ = &seed, spread_ = f.spread, intensity_ = a.intensity, mono_ = f.mono;
+        coder_ = &coder, seed_ = &seed, level_ = f.level, spread_ = f.spread, intensity_ = a.intensity, mono_ = f.mono;
         const int lm = f.lm, blocks = f.transient ? 1 << lm : 1;
         int balance = a.balance, source = 0;
         bool dual = a.dual, move = true;
         for (int b = f.start; b < f.end; b++) {
             const int at = kEdges[b] << lm, n = width(b) << lm, first = kEdges[f.start] << lm;
-            const int tell = rd.tell_frac();
+            const int tell = coder.tell_frac();
             if (b != f.start) balance -= tell;
             left_ = f.bits - tell - 1;
             int bits = 0;
@@ -270,7 +278,8 @@ private:
     }
 
     // Section 4.3.4.4: the angle between the two halves or channels of n coefficients each
-    Split split(const Band& s, int n, int& bits, int blocks, int lm, bool stereo, unsigned& fill, int halves) {
+    // measured: that of the input, from 0 to 16384
+    Split split(const Band& s, int n, int& bits, int blocks, int lm, bool stereo, unsigned& fill, int halves, int measured) {
         static constexpr int16_t kExp[8] = {16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048};
         const int pulse_cap = kLogWidth[s.band] + lm * 8;
         const int offset = (pulse_cap >> 1) - (stereo && n == 2 ? 16 : 4);
@@ -280,36 +289,36 @@ private:
         if (stereo && s.band >= intensity_) steps = 1;
 
         Split r{};
-        const int tell = rd_->tell_frac();
+        const int tell = coder_->tell_frac();
         if (steps != 1) {
             const int half = steps >> 1;
-            int angle;
+            int angle = (measured * steps + 8192) >> 14;
             if (stereo && n > 2) {
-                const int total = 3 * (half + 1) + half, v = int(rd_->decode(uint32_t(total)));
-                angle = v < (half + 1) * 3 ? v / 3 : half + 1 + v - (half + 1) * 3;
-                const int low = angle <= half ? 3 * angle : angle - 1 - half + (half + 1) * 3;
-                rd_->update(uint32_t(low), uint32_t(low + (angle <= half ? 3 : 1)), uint32_t(total));
-            } else if (blocks > 1 || stereo) {
-                angle = int(rd_->uint(uint32_t(steps + 1)));
-            } else {
-                const int total = (half + 1) * (half + 1), v = int(rd_->decode(uint32_t(total)));
-                int low, size;
-                if (v < half * (half + 1) >> 1) {
-                    angle = int(root(uint32_t(8 * v + 1)) - 1) >> 1;
-                    size = angle + 1;
-                    low = angle * (angle + 1) >> 1;
-                } else {
-                    angle = int(uint32_t(2 * (steps + 1)) - root(uint32_t(8 * (total - v - 1) + 1))) >> 1;
-                    size = steps + 1 - angle;
-                    low = total - ((steps + 1 - angle) * (steps + 2 - angle) >> 1);
+                const int total = 3 * (half + 1) + half;
+                if constexpr (!kEncodes) {
+                    const int v = int(coder_->decode(uint32_t(total)));
+                    angle = v < (half + 1) * 3 ? v / 3 : half + 1 + v - (half + 1) * 3;
                 }
-                rd_->update(uint32_t(low), uint32_t(low + size), uint32_t(total));
+                const int low = angle <= half ? 3 * angle : angle - 1 - half + (half + 1) * 3;
+                symbol(low, angle <= half ? 3 : 1, total);
+            } else if (blocks > 1 || stereo) {
+                angle = int(coder_->uint(uint32_t(steps + 1), uint32_t(angle)));
+            } else {
+                const int total = (half + 1) * (half + 1);
+                if constexpr (!kEncodes) {
+                    const int v = int(coder_->decode(uint32_t(total)));
+                    angle = v < half * (half + 1) >> 1
+                                ? int(root(uint32_t(8 * v + 1)) - 1) >> 1
+                                : int(uint32_t(2 * (steps + 1)) - root(uint32_t(8 * (total - v - 1) + 1))) >> 1;
+                }
+                const int size = angle <= half ? angle + 1 : steps + 1 - angle;
+                symbol(angle <= half ? angle * (angle + 1) >> 1 : total - (size * (size + 1) >> 1), size, total);
             }
             r.angle = angle * 16384 / steps;
         } else if (stereo) {
-            r.invert = bits > 16 && left_ > 16 && rd_->bit_logp(2) && !mono_;
+            r.invert = bits > 16 && left_ > 16 && coder_->bit_logp(2, measured > 8192) && !mono_;
         }
-        r.used = rd_->tell_frac() - tell;
+        r.used = coder_->tell_frac() - tell;
         bits -= r.used;
 
         if (r.angle == 0) {
@@ -323,6 +332,16 @@ private:
             r.delta = mul16((n - 1) << 7, log2_tan(r.side, r.mid));
         }
         return r;
+    }
+
+    void symbol(int low, int size, int total) {
+        if constexpr (kEncodes) coder_->encode(uint32_t(low), uint32_t(low + size), uint32_t(total));
+        else coder_->update(uint32_t(low), uint32_t(low + size), uint32_t(total));
+    }
+    static int angle_of(const float* mid, const float* side, int n) {
+        float m = 1e-15f, s = 1e-15f;
+        for (int i = 0; i < n; i++) m += mid[i] * mid[i], s += side[i] * side[i];
+        return int(.5f + 16384 * .63661977236758134f * std::atan2(std::sqrt(s), std::sqrt(m)));
     }
 
     // Both halves of a split share the bits; what the first leaves goes to the second. f(second half, bits)
@@ -348,7 +367,7 @@ private:
             n >>= 1;
             const int halves = (blocks + 1) >> 1;
             if (blocks == 1) fill = (fill & 1) | fill << 1;
-            Split r = split(s, n, bits, blocks, lm - 1, false, fill, halves);
+            Split r = split(s, n, bits, blocks, lm - 1, false, fill, halves, kEncodes ? angle_of(x, x + n, n) : 0);
             if (blocks > 1 && (r.angle & 0x3fff)) {
                 // More for the quieter half of blocks, as the louder masks it less
                 if (r.angle > 8192) r.delta -= r.delta >> (4 - (lm - 1));
@@ -377,7 +396,17 @@ private:
             left_ += price(q);
             left_ -= price(--q);
         }
-        if (q) return pulses(x, n, q < 8 ? q : (8 + (q & 7)) << ((q >> 3) - 1), blocks, gain);
+        const int k = q < 8 ? q : (8 + (q & 7)) << ((q >> 3) - 1);
+        if constexpr (kEncodes) {
+            if (k) write_pulses(x, n, k, blocks);
+            return 0;
+        } else {
+            return k ? pulses(x, n, k, blocks, gain) : fold(x, n, blocks, low, gain, fill);
+        }
+    }
+
+    // A part without pulses: what lies below it, or noise
+    unsigned fold(float* x, int n, int blocks, const float* low, float gain, unsigned fill) {
 
         const unsigned all = (1u << blocks) - 1;
         fill &= all;
@@ -400,10 +429,23 @@ private:
         return fill;
     }
 
+    void write_pulses(float* x, int n, int k, int blocks) {
+        const PulseCounts& u = kPulseCounts;
+        rotate(x, n, k, blocks);
+        place(x, n, k);
+        uint32_t index = 0;
+        for (int i = 0, left = k; left > 0; i++) {
+            if (x[i] < 0 && placed_[i]) index += u(n - i, left + 1);
+            left -= placed_[i];
+            index += u(n - i, left);
+        }
+        coder_->uint(u(n, k) + u(n, k + 1), index);
+    }
+
     // Section 4.3.4.2: the vector of k pulses, then its rotation
     unsigned pulses(float* x, int n, int k, int blocks, float gain) {
         const PulseCounts& u = kPulseCounts;
-        uint32_t index = rd_->uint(u(n, k) + u(n, k + 1));
+        uint32_t index = coder_->uint(u(n, k) + u(n, k + 1));
         const int total = k;
         int energy = 0;
         int i = 0;
@@ -431,7 +473,34 @@ private:
         return mask;
     }
 
-    // Section 4.3.4.3
+    // The k pulses nearest to the direction of x, without signs
+    void place(const float* x, int n, int k) {
+        float sum = 1e-15f, along = 0, energy = 0;
+        for (int i = 0; i < n; i++) sum += size_[i] = std::abs(x[i]), placed_[i] = 0;
+        int left = k;
+        if (2 * k > n && sum > 1e-9f) {
+            // Most of them by projection; rounding down leaves some over.
+            const float scale = (float(k) + .8f) / sum;
+            for (int i = 0; i < n && left; i++) {
+                const int v = std::min(int(scale * size_[i]), left);
+                placed_[i] = v, left -= v;
+                along += float(v) * size_[i], energy += float(v * v);
+            }
+        }
+        // The others one by one where (x y)^2 / (y y) grows the most
+        for (; left; left--) {
+            int best = 0;
+            float top = -1, under = 1;
+            for (int i = 0; i < n; i++) {
+                const float a = along + size_[i], e = energy + float(2 * placed_[i] + 1), score = a * a;
+                if (score * under > top * e) top = score, under = e, best = i;
+            }
+            along += size_[best], energy += float(2 * placed_[best] + 1);
+            placed_[best]++;
+        }
+    }
+
+    // Section 4.3.4.3, for an encoder the other way
     void rotate(float* x, int n, int k, int blocks) const {
         static constexpr int kFactor[3] = {15, 10, 5};
         if (2 * k >= n || spread_ == kSpreadNone) return;
@@ -444,8 +513,9 @@ private:
         }
         n /= blocks;
         for (int b = 0; b < blocks; b++, x += n) {
-            if (stride) turn(x, n, stride, s, c);
-            turn(x, n, 1, c, s);
+            if (kEncodes) turn(x, n, 1, c, -s);
+            if (stride) turn(x, n, stride, s, kEncodes ? -c : c);
+            if (!kEncodes) turn(x, n, 1, c, s);
         }
     }
     static void turn(float* x, int n, int stride, float c, float s) {
@@ -488,7 +558,7 @@ private:
     void sign(float& x, int& bits) {
         bool minus = false;
         if (left_ >= 8) {
-            minus = rd_->raw(1);
+            minus = coder_->raw(1, x < 0);
             left_ -= 8;
             bits -= 8;
         }
@@ -508,8 +578,8 @@ private:
         const bool one = s.blocks == 1;
         const int join = std::max(s.tf, 0);
         int blocks = s.blocks, size = n / blocks, divide = 0;
-        float* copy = nullptr;
-        if (low && (join || (!(size & 1) && s.tf < 0) || blocks > 1)) {
+        float* copy = kEncodes ? x : nullptr; // what follows the change of the resolution
+        if (!kEncodes && low && (join || (!(size & 1) && s.tf < 0) || blocks > 1)) {
             std::copy_n(low, n, scratch_);
             low = copy = scratch_;
         }
@@ -526,6 +596,7 @@ private:
         if (blocks > 1 && copy) by_block(copy, size >> join, blocks << join, one);
 
         unsigned mask = part(s, x, n, bits, blocks, low, s.lm, gain, fill);
+        if constexpr (kEncodes) return 0;
 
         if (blocks > 1) by_frequency(x, size >> join, blocks << join, one);
         for (int i = 0; i < divide; i++) {
@@ -554,7 +625,23 @@ private:
             return 1;
         }
         const unsigned whole = fill;
-        const Split r = split(s, n, bits, s.blocks, s.lm, true, fill, s.blocks);
+        int measured = 0;
+        if constexpr (kEncodes) {
+            for (int i = 0; i < n; i++) scratch_[i] = x[i] + y[i], temp_[i] = y[i] - x[i];
+            measured = angle_of(scratch_, temp_, n);
+        }
+        const Split r = split(s, n, bits, s.blocks, s.lm, true, fill, s.blocks, measured);
+        if constexpr (kEncodes) {
+            // Only the middle is left: of each channel as much as it is loud
+            float l = .70710678f, d = l;
+            if (!r.angle) l = level_[0][s.band], d = level_[1][s.band] * (r.invert ? -1.f : 1.f);
+            const float g = 1 / (std::sqrt(l * l + d * d) + 1e-15f);
+            for (int i = 0; i < n; i++) {
+                const float a = x[i], b = y[i];
+                x[i] = g * (l * a + d * b);
+                y[i] = g * (l * b - d * a);
+            }
+        }
         const float mid = r.mid * (1 / 32768.f), side = r.side * (1 / 32768.f);
         unsigned mask = 0;
         if (n == 2) {
@@ -562,8 +649,9 @@ private:
             const bool coded = r.angle != 0 && r.angle != 16384;
             left_ -= r.used + (coded ? 8 : 0);
             float *a = r.angle > 8192 ? y : x, *b = r.angle > 8192 ? x : y;
-            const float sign = coded && rd_->raw(1) ? -1.f : 1.f;
+            const float sign = coded && coder_->raw(1, a[0] * b[1] < a[1] * b[0]) ? -1.f : 1.f;
             mask = single(s, a, n, bits - (coded ? 8 : 0), low, out, 1.f, whole);
+            if constexpr (kEncodes) return 0;
             b[0] = -sign * a[1];
             b[1] = sign * a[0];
             for (int i = 0; i < 2; i++) {
@@ -576,9 +664,9 @@ private:
                 if (second) mask |= single(s, y, n, b, nullptr, nullptr, side, fill >> s.blocks);
                 else mask |= single(s, x, n, b, low, out, 1.f, fill);
             });
-            merge(x, y, mid, n);
+            if (!kEncodes) merge(x, y, mid, n);
         }
-        if (r.invert)
+        if (r.invert && !kEncodes)
             for (int i = 0; i < n; i++) y[i] = -y[i];
         return mask;
     }
@@ -600,12 +688,15 @@ private:
         }
     }
 
-    RangeDecoder* rd_ = nullptr;
+    Coder* coder_ = nullptr;
+    const float (*level_)[kBands] = nullptr;
     uint32_t* seed_ = nullptr;
     int spread_ = 0, intensity_ = 0, left_ = 0;
     bool mono_ = false;
     float fold_[2][100 << kMaxLm] = {};
     float scratch_[22 << kMaxLm] = {}, temp_[22 << kMaxLm] = {};
+    float size_[22 << kMaxLm] = {}; // of an encoder, as the next
+    int placed_[22 << kMaxLm] = {};
 };
 
 // Section 4.3.5: blocks of a transient that got no pulses are filled with noise below the energy of the last frames.

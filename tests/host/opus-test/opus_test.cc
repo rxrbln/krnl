@@ -1,11 +1,14 @@
 // Tests of the Opus decoder without libopus: streams of opus_gen.cc, what containers say of start and end, packets that
-// are not valid, damaged ones
+// are not valid, damaged ones; the encoder against the decoder
 // Copyright (C) 2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "media/encode.h"
 #include "media/media.h"
+#include "media/mux.h"
 #include "opus_streams.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -349,14 +352,113 @@ void test_damaged() {
     check(good, "damaged packets", "samples in range");
 }
 
+// The distance in dB of what was decoded to what was encoded, from a sample on
+double distance(const std::vector<float>& in, const std::vector<float>& out, size_t from) {
+    double signal = 1e-12, noise = 1e-12;
+    for (size_t i = from; i < std::min(in.size(), out.size()); i++) {
+        signal += double(in[i]) * in[i];
+        noise += double(in[i] - out[i]) * (in[i] - out[i]);
+    }
+    return 10 * std::log10(signal / noise);
+}
+
+std::vector<float> sound(int kind, int channels, int samples) {
+    std::vector<float> v;
+    uint32_t seed = 1;
+    for (int i = 0; i < samples; i++)
+        for (int c = 0; c < channels; c++) {
+            seed = seed * 1664525 + 1013904223;
+            const double t = i / 48000., noise = int32_t(seed) / 2147483648.;
+            double x = 0;
+            switch (kind) {
+            case 0: x = .3 * std::sin((2765 + 3475 * c) * t) + .1 * std::sin(700 * t); break;
+            case 1: x = .5 * noise; break;
+            case 2: x = .8 * noise * std::exp(-(i % 12000) / 300.); break;
+            case 3: x = c ? 0 : .4 * std::sin(3000 * t); break;
+            case 4: x = (c ? -.3 : .3) * std::sin(5000 * t); break;
+            case 5: x = 1.9 * noise; break; // has to be limited
+            case 6: x = i / 9600 % 2 ? .4 * std::sin(2000 * t) : 0; break;
+            }
+            v.push_back(float(x));
+        }
+    return v;
+}
+
+void test_encoder() {
+    constexpr int kFrame = media::OpusAudioEncoder::kFrameSamples;
+    // At 128 kbit/s for each channel; noise at the top of the spectrum is lost in every encoder
+    constexpr double kLeast[] = {25, 5, 5, 25, 25, 4, 20};
+    for (int kind = 0; kind < 7; kind++)
+        for (int channels = 1; channels <= 2; channels++)
+            for (const uint32_t kbps : {16u, 24u, 48u, 96u, 128u * uint32_t(channels), 510u}) {
+                char name[64];
+                std::snprintf(name, sizeof name, "encoder, sound %d, %d channels, %u kbit/s", kind, channels, kbps);
+                media::OpusAudioEncoder e;
+                check(e.open({48000, uint32_t(channels), kbps}), name, "open");
+                media::OpusAudioDecoder d;
+                check(d.open(info(e.extradata())), name, "header");
+                std::vector<float> in = sound(kind, channels, 25 * kFrame), out;
+                bool same = true, sized = true;
+                media::Packet p;
+                media::AudioFrame f;
+                for (int i = 0; i < 25; i++) {
+                    same &= e.encode(in.data() + i * kFrame * channels, kFrame, i * 20000, p) && d.decode(p, f) &&
+                            d.final_range() == e.final_range();
+                    sized &= p.data.size() <= std::min(kbps * 20 / 8, 1276u);
+                    out.insert(out.end(), f.samples.begin(), f.samples.end());
+                }
+                check(same, name, "final range");
+                check(sized, name, "size");
+                for (float& v : in) v = std::clamp(v, -1.f, 1.f);
+                if (kbps == 128u * uint32_t(channels))
+                    check(distance(in, out, 0) > kLeast[kind], name, "sound");
+            }
+
+    media::OpusAudioEncoder e;
+    media::Packet p, again;
+    check(!e.encode(nullptr, 0, 0, p), "encoder", "not open");
+    check(!e.open({48000, 3, 96}), "encoder", "three channels");
+    check(e.open({48000, 2, 96}), "encoder", "open");
+    const std::vector<float> in = sound(0, 2, kFrame), none(size_t(2 * kFrame));
+    check(e.encode(in.data(), 100, 0, p) && p.duration_us == 20000, "encoder", "a short frame");
+    e.reset();
+    check(e.encode(in.data(), 100, 0, again) && again.data == p.data, "encoder", "after a reset");
+    e.reset();
+    check(e.encode(none.data(), kFrame, 0, p) && p.data.size() <= 3, "encoder", "silence is small");
+}
+
+void test_muxer() {
+    constexpr int kFrame = media::OpusAudioEncoder::kFrameSamples;
+    media::OpusAudioEncoder e;
+    e.open({48000, 2, 256});
+    media::WebmMuxer mux;
+    const uint32_t track = mux.add_audio_track(media::CodecId::Opus, 48000, 2, e.extradata());
+    mux.write_header();
+    const std::vector<float> in = sound(0, 2, 10 * kFrame);
+    media::Packet p;
+    for (int i = 0; i < 10; i++) {
+        e.encode(in.data() + i * kFrame * 2, kFrame, i * 20000, p);
+        mux.write_packet(track, p.data.data(), p.data.size(), p.pts_us, true);
+    }
+    mux.finalize();
+    const std::vector<uint8_t> file = mux.buffer();
+    media::MediaPipeline whole;
+    media::AudioFrame f;
+    check(whole.open(file.data(), file.size()) && whole.decode_all_audio(f), "muxer", "open");
+    check(f.pts_us == 0, "muxer", "time of the first sample");
+    check(distance(in, f.samples, 0) > 25, "muxer", "samples in their place");
+}
+
 } // namespace
 
 int main() {
+    test_encoder();
+    test_muxer();
     test_streams();
     test_header();
     test_containers();
     test_invalid();
     test_damaged();
-    std::printf("Opus decoder tests: %d passed, %d failed\n", g_passed, g_failed);
+    std::printf("Opus tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed != 0;
 }

@@ -524,6 +524,11 @@ public:
             if (!tr.codec_private.empty()) {
                 mux_detail::ebml_push_bin(te, 0x63A2u, tr.codec_private.data(), tr.codec_private.size());
             }
+            if (tr.codec == CodecId::Opus && tr.codec_private.size() >= 12) {
+                const uint64_t skip = abi::rd_le16(tr.codec_private.data() + 10);
+                mux_detail::ebml_push_uint(te, 0x56AAu, skip * 1000000000ULL / 48000); // CodecDelay
+                mux_detail::ebml_push_uint(te, 0x56BBu, 80000000ULL);                  // SeekPreRoll
+            }
             if (tr.type == MediaType::Video) {
                 std::vector<uint8_t> vid;
                 mux_detail::ebml_push_uint(vid, 0xB0u, tr.width);

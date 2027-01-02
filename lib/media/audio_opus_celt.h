@@ -7,6 +7,7 @@
 #include "media/audio_opus_bands.h"
 #include "media/audio_opus_mdct.h"
 #include "media/audio_opus_range.h"
+#include "media/audio_opus_side.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,11 +19,7 @@ namespace media::opus::celt {
 
 class CeltDecoder {
 public:
-    explicit CeltDecoder(int channels) : channels_(channels), window_(size_t(kOverlap)) {
-        for (int i = 0; i < kOverlap; i++) {
-            const double s = std::sin(.5 * kPi * (i + .5) / kOverlap);
-            window_[size_t(i)] = float(std::sin(.5 * kPi * s * s));
-        }
+    explicit CeltDecoder(int channels) : channels_(channels), window_(overlap_window()) {
         for (int lm = 0; lm <= kMaxLm; lm++) mdct_.emplace_back(lm);
         reset();
     }
@@ -70,17 +67,18 @@ public:
             tell = rd.tell();
         }
         const bool intra = tell + 3 <= bits && rd.bit_logp(3);
-        coarse_energy(rd, start, end, lm, coded, intra);
+        float* const energies[2] = {state_[0].energy, state_[1].energy};
+        code_energy(rd, start, end, lm, coded, intra, energies);
 
         int tf[kBands];
-        resolution(rd, start, end, lm, transient, tf);
+        code_resolution(rd, start, end, lm, transient, tf);
         const int spread = rd.tell() + 4 <= bits ? rd.icdf(kSpreadIcdf, 5) : int(kSpreadNormal);
 
-        Allocation a;
-        boosts(rd, a, start, end, lm, coded);
+        Allocation a{};
+        const int trim = code_boosts(rd, a, start, end, lm, coded);
         int left = (bits << 3) - rd.tell_frac() - 1;
         const int reserve = transient && lm >= 2 && left >= (lm + 2) << 3 ? 8 : 0;
-        allocate(rd, a, start, end, lm, coded, trim_, left - reserve);
+        allocate(rd, a, start, end, lm, coded, trim, left - reserve);
 
         for (int b = start; b < end; b++)
             if (a.fine[b] > 0)
@@ -89,7 +87,7 @@ public:
 
         float* const x[2] = {shape_[0], shape_[1]};
         uint8_t masks[2][kBands] = {};
-        bands_.decode(rd, {start, end, lm, transient, spread, tf, (bits << 3) - reserve, channels_ == 1}, a, coded, x, masks, seed_);
+        bands_.run(rd, {start, end, lm, transient, spread, tf, (bits << 3) - reserve, channels_ == 1}, a, coded, x, masks, seed_);
         const bool fill = reserve && rd.raw(1);
 
         // What is left refines the energy.
@@ -170,91 +168,6 @@ private:
         float lpc[kOrder] = {};
         float emphasis = 0;
     };
-
-    // Section 4.3.2.1
-    void coarse_energy(RangeDecoder& rd, int start, int end, int lm, int coded, bool intra) {
-        const uint8_t* model = kEnergyModel[lm][intra];
-        const float from_frame = intra ? 0 : kPredFrame[lm], from_band = intra ? kPredBandIntra : kPredBand[lm];
-        float below[2] = {};
-        for (int b = start; b < end; b++)
-            for (int c = 0; c < coded; c++) {
-                const int left = rd.bits() - rd.tell();
-                int q = -1;
-                if (left >= 15) {
-                    q = laplace(rd, unsigned(model[2 * b]) << 7, model[2 * b + 1] << 6);
-                } else if (left >= 2) {
-                    q = rd.icdf(kSmallEnergyIcdf, 2);
-                    q = q >> 1 ^ -(q & 1);
-                } else if (left >= 1) {
-                    q = -int(rd.bit_logp(1));
-                }
-                float& e = state_[c].energy[b];
-                e = from_frame * std::max(-9.f, e) + below[c] + float(q);
-                below[c] += float(q) - from_band * float(q);
-            }
-    }
-    static int laplace(RangeDecoder& rd, unsigned size, int decay) {
-        const unsigned v = rd.decode_bin(15);
-        unsigned low = 0;
-        int q = 0;
-        if (v >= size) {
-            q = 1;
-            low = size;
-            size = ((32768 - 32 - size) * unsigned(16384 - decay) >> 15) + 1;
-            for (; size > 1 && v >= low + 2 * size; q++) {
-                size *= 2;
-                low += size;
-                size = ((size - 2) * unsigned(decay) >> 15) + 1;
-            }
-            if (size <= 1) {
-                const int more = int(v - low) >> 1;
-                q += more;
-                low += 2 * unsigned(more);
-            }
-            if (v < low + size) q = -q;
-            else low += size;
-        }
-        rd.update(low, std::min(low + size, 32768u), 32768);
-        return q;
-    }
-
-    // Section 4.3.1
-    static void resolution(RangeDecoder& rd, int start, int end, int lm, bool transient, int* tf) {
-        int logp = transient ? 2 : 4;
-        const bool reserve = lm > 0 && rd.tell() + logp + 1 <= rd.bits();
-        const int budget = rd.bits() - reserve;
-        bool changed = false, any = false;
-        for (int b = start; b < end; b++) {
-            if (rd.tell() + logp <= budget) {
-                changed ^= rd.bit_logp(unsigned(logp));
-                any |= changed;
-            }
-            tf[b] = changed;
-            logp = transient ? 4 : 5;
-        }
-        const auto& table = kTfChange[lm][transient];
-        const bool select = reserve && table[0][any] != table[1][any] && rd.bit_logp(1);
-        for (int b = start; b < end; b++) tf[b] = table[select][tf[b]];
-    }
-
-    // The boosts of single bands and the tilt of the allocation
-    void boosts(RangeDecoder& rd, Allocation& a, int start, int end, int lm, int coded) {
-        int logp = 6, bits = rd.bits() << 3, tell = rd.tell_frac();
-        for (int b = start; b < end; b++) {
-            const int n = coded * width(b) << lm, quantum = std::min(n << 3, std::max(6 << 3, n));
-            a.cap[b] = (kCaps[lm][coded - 1][b] + 64) * n >> 2;
-            a.boost[b] = 0;
-            for (int p = logp; tell + (p << 3) < bits && a.boost[b] < a.cap[b]; p = 1) {
-                const bool more = rd.bit_logp(unsigned(p));
-                tell = rd.tell_frac();
-                if (!more) break;
-                a.boost[b] += quantum;
-                bits -= quantum;
-            }
-            if (a.boost[b]) logp = std::max(2, logp - 1);
-        }
-        trim_ = tell + (6 << 3) <= bits ? rd.icdf(kTrimIcdf, 7) : 5;
-    }
 
     void denormalize(int c, int lm, int start, int end, const float* energy) {
         float* x = shape_[c];
@@ -439,12 +352,12 @@ private:
     int channels_;
     std::vector<float> window_;
     std::vector<Mdct> mdct_;
-    BandDecoder bands_;
+    BandCoder<RangeDecoder> bands_;
     Channel state_[2];
     float shape_[2][kMaxFrame] = {};
     Filter filter_, old_filter_; // of the last frame and the one before it
     uint32_t seed_ = 0;
-    int losses_ = 0, pitch_ = 0, trim_ = 5;
+    int losses_ = 0, pitch_ = 0;
     bool repeats_ = false; // pitch_ and lpc are of this loss
 };
 

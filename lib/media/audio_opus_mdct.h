@@ -1,4 +1,4 @@
-// Inverse MDCT of the CELT layer for 120, 240, 480 and 960 coefficients (RFC 6716, section 4.3.7)
+// MDCT of the CELT layer in both directions for 120, 240, 480 and 960 coefficients (RFC 6716, section 4.3.7)
 // Copyright (C) 2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -139,9 +139,18 @@ private:
     std::vector<float> work_;
 };
 
+inline std::vector<float> overlap_window() {
+    std::vector<float> w(size_t{kOverlap});
+    for (int i = 0; i < kOverlap; i++) {
+        const double s = std::sin(.5 * kPi * (i + .5) / kOverlap);
+        w[size_t(i)] = float(std::sin(.5 * kPi * s * s));
+    }
+    return w;
+}
+
 class Mdct {
 public:
-    explicit Mdct(int lm) : n_(kShortSize << lm), fft_(n_ / 2), re_(size_t(n_ / 2)), im_(re_), dct_(size_t(n_)) {
+    explicit Mdct(int lm) : n_(kShortSize << lm), fft_(n_ / 2), re_(size_t(n_ / 2)), im_(re_), dct_(size_t(n_)), fold_(dct_) {
         for (int k = 0; k < n_ / 2; k++) {
             const double a = -kPi * (4 * k + 1) / (4 * n_), b = -kPi * k / n_;
             pre_.push_back({float(std::cos(a)), float(std::sin(a))});
@@ -153,19 +162,8 @@ public:
     // are windowed and added, the next are set; the last kOverlap are windowed and wait for the next block.
     void inverse(const float* in, int stride, float* out, const float* window) {
         const int half = n_ / 2, quarter = n_ / 2 - kOverlap / 2;
-        for (int k = 0; k < half; k++) {
-            const float a = in[2 * k * stride], b = in[(n_ - 1 - 2 * k) * stride];
-            re_[size_t(k)] = a * pre_[size_t(k)].first - b * pre_[size_t(k)].second;
-            im_[size_t(k)] = a * pre_[size_t(k)].second + b * pre_[size_t(k)].first;
-        }
-        fft_.run(re_.data(), im_.data());
-        // u: the DCT-IV, whose second half starts the block and whose first ends it, both mirrored at the overlaps
-        float* u = dct_.data();
-        for (int k = 0; k < half; k++) {
-            const float r = re_[size_t(k)], i = im_[size_t(k)], c = post_[size_t(k)].first, s = post_[size_t(k)].second;
-            u[2 * k] = r * c - i * s;
-            u[n_ - 1 - 2 * k] = -(r * s + i * c);
-        }
+        // u: its second half starts the block and its first ends it, both mirrored at the overlaps
+        const float* u = transform(in, stride);
         // y[n] = u[n + N/2] below N/2, -u[3N/2 - 1 - n] below 3N/2, -u[n - 3N/2] above
         for (int i = 0; i < kOverlap / 2; i++) {
             out[i] += window[i] * u[quarter + i + half];
@@ -178,11 +176,43 @@ public:
         }
     }
 
+    // The other way: in has the samples from the start of the overlap on, n + kOverlap of them.
+    void forward(const float* in, float* out, int stride, const float* window) {
+        const int half = n_ / 2, quarter = n_ / 2 - kOverlap / 2;
+        float* v = fold_.data();
+        for (int i = 0; i < kOverlap / 2; i++) {
+            const int j = kOverlap - 1 - i;
+            v[quarter + i + half] = window[i] * in[i] - window[j] * in[j];
+            v[kOverlap / 2 - 1 - i] = -window[j] * in[n_ + i] - window[i] * in[n_ + j];
+        }
+        for (int i = kOverlap; i < n_; i++) v[3 * half - 1 - quarter - i] = -in[i];
+        const float* u = transform(v, 1);
+        for (int k = 0; k < n_; k++) out[k * stride] = u[k] * (2.f / float(n_));
+    }
+
 private:
+    // DCT-IV, its own inverse but for a factor of n / 2
+    const float* transform(const float* in, int stride) {
+        const int half = n_ / 2;
+        for (int k = 0; k < half; k++) {
+            const float a = in[2 * k * stride], b = in[(n_ - 1 - 2 * k) * stride];
+            re_[size_t(k)] = a * pre_[size_t(k)].first - b * pre_[size_t(k)].second;
+            im_[size_t(k)] = a * pre_[size_t(k)].second + b * pre_[size_t(k)].first;
+        }
+        fft_.run(re_.data(), im_.data());
+        float* u = dct_.data();
+        for (int k = 0; k < half; k++) {
+            const float r = re_[size_t(k)], i = im_[size_t(k)], c = post_[size_t(k)].first, s = post_[size_t(k)].second;
+            u[2 * k] = r * c - i * s;
+            u[n_ - 1 - 2 * k] = -(r * s + i * c);
+        }
+        return u;
+    }
+
     int n_;
     Fft fft_;
     std::vector<std::pair<float, float>> pre_, post_;
-    std::vector<float> re_, im_, dct_;
+    std::vector<float> re_, im_, dct_, fold_;
 };
 
 } // namespace media::opus::celt
