@@ -28,11 +28,14 @@ enum class MediaType : uint8_t {
 enum class ContainerId : uint8_t {
     Unknown = 0,
     Wav,
+    Aiff,     // AIFF / AIFF-C (IFF FORM)
+    Au,       // Sun / NeXT .au / .snd
     Mp4,      // ISO BMFF (MP4 / M4A / MOV / fMP4)
     Webm,     // EBML WebM / Matroska (MKV)
     Ogg,      // Ogg framing (Opus / Vorbis / FLAC / Theora)
     Ivf,      // Duck IVF (AV1 / VP8 / VP9)
     Flac,     // Native FLAC stream ("fLaC")
+    Adts,     // Raw ADTS AAC elementary stream
     Mp3,      // MPEG Audio elementary stream
     AnnexB,   // Raw H.264 / H.265 Annex-B elementary stream
     Mjpeg,    // Concatenated JPEG frames
@@ -42,6 +45,7 @@ enum class CodecId : uint16_t {
     Unknown = 0,
     // Audio codecs
     PcmU8,
+    PcmS8,
     PcmS16LE,
     PcmS16BE,
     PcmS24LE,
@@ -386,6 +390,7 @@ inline void yuy2_to_rgba(const uint8_t* src, uint32_t stride,
 inline const char* codec_name(CodecId id) {
     switch (id) {
     case CodecId::PcmU8:       return "pcm_u8";
+    case CodecId::PcmS8:       return "pcm_s8";
     case CodecId::PcmS16LE:    return "pcm_s16le";
     case CodecId::PcmS16BE:    return "pcm_s16be";
     case CodecId::PcmS24LE:    return "pcm_s24le";
@@ -432,11 +437,14 @@ inline const char* codec_name(CodecId id) {
 inline const char* container_name(ContainerId id) {
     switch (id) {
     case ContainerId::Wav:    return "wav";
+    case ContainerId::Aiff:   return "aiff";
+    case ContainerId::Au:     return "au";
     case ContainerId::Mp4:    return "mp4";
     case ContainerId::Webm:   return "webm";
     case ContainerId::Ogg:    return "ogg";
     case ContainerId::Ivf:    return "ivf";
     case ContainerId::Flac:   return "flac";
+    case ContainerId::Adts:   return "adts";
     case ContainerId::Mp3:    return "mp3";
     case ContainerId::AnnexB: return "annexb";
     case ContainerId::Mjpeg:  return "mjpeg";

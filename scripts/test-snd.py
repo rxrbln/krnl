@@ -24,7 +24,7 @@ users = importlib.import_module("test-users")
 # QEMU audio diagnostics can interrupt a serial command echo.
 # Keep them on the host's stderr, separate from the guest console.
 SoundGuest = partial(users.Guest, stderr=None)
-PROGRAMS = ["aplay", "midplay", "sleep", "vrtl", "dd", "wc"]
+PROGRAMS = ["play", "midplay", "sleep", "vrtl", "dd", "wc"]
 CARDS = {"hda": (["-device", "intel-hda", "-device", "hda-output,audiodev=a"], 1), "ac97": (["-device", "AC97,audiodev=a"], 1),
          "usb": (["-device", "qemu-xhci", "-device", "usb-audio,audiodev=a"], 1),
          "sb16": (["-device", "sb16,audiodev=a"], 0),  # not at 48 kHz: all is mixed
@@ -126,12 +126,12 @@ def test(card):
         try:
             wait_for_card(g, card in ("usb", "sb16"))
             g.run("echo -n 'vol 100' > /dev/snd/controlC0")
-            g.run("aplay /snd/low.wav > /tmp/1 &")
+            g.run("play /snd/low.wav > /tmp/1 &")
             time.sleep(1.5)
             one, text = status(g)
             expect(one.get("direct") == (streams > 0) and one.get("mixed") == (streams == 0), f"one program plays directly: {text.strip()}")
             time.sleep(4)
-            g.run("aplay /snd/mid.wav > /tmp/1 & aplay /snd/low.wav > /tmp/2 & aplay /snd/odd.wav > /tmp/3 &")
+            g.run("play /snd/mid.wav > /tmp/1 & play /snd/low.wav > /tmp/2 & play /snd/odd.wav > /tmp/3 &")
             time.sleep(1.5)
             all_three, text = status(g)
             expect(all_three.get("direct", 0) + all_three.get("mixed", 0) == 3, f"three programs play: {text.strip()}")
@@ -142,7 +142,7 @@ def test(card):
             g.check("midplay --opl < /snd/note.opl", True, "chip=libsndsynth-opl3")
             time.sleep(1)
             idle, text = status(g)
-            g.check("mkdir -p /ext2/tmp && aplay --selftest", True, "aplay OK")
+            g.check("mkdir -p /ext2/tmp && play --selftest", True, "play OK")
             expect(idle.get("underruns") == 0, f"underruns: {text.strip()}")
             report.append(f"{card}: {text.strip()}")
         finally:
@@ -181,7 +181,7 @@ def test_dos(name):
             if step:
                 report.append(f"FAIL {name}: step {step}: {out.strip()[-300:]}")
             if audio:  # programs of the host record, too, while the mixer plays two others
-                g.run("aplay /dos/low.wav > /tmp/1 & aplay /dos/mid.wav > /tmp/2 &")
+                g.run("play /dos/low.wav > /tmp/1 & play /dos/mid.wav > /tmp/2 &")
                 time.sleep(1)
                 mixed = status(g)[0].get("mixed")
             for _ in range(RECORDINGS if audio else 0):
@@ -217,7 +217,7 @@ def test_guest(_name):
         (work / "root/bin").mkdir(parents=True)
         for name in ("low", "mid"):
             make_tone(work / f"root/{name}.wav", *TONES[name])
-        for name in ("aplay", "sleep"):
+        for name in ("play", "sleep"):
             shutil.copy(f"build/x86_64/user/ext2_{name}.elf", work / "root/bin" / name)
         guest = work / "guest.img"
         subprocess.run([users.tool("mke2fs"), "-q", "-t", "ext4", "-F", "-E", "root_owner=0:0", "-d", work / "root", guest, "16M"], check=True)
@@ -237,7 +237,7 @@ def test_guest(_name):
             prompt = b"\r$ \x1b[K"
             g.console.receive(40, prompt)
             time.sleep(1)
-            g.console.send(b"sh -c 'cd /; cat /dev/snd/controlC0; /bin/aplay low.wav & /bin/aplay mid.wav; /bin/sleep 1; echo ended'\r")
+            g.console.send(b"sh -c 'cd /; cat /dev/snd/controlC0; /bin/play low.wav & /bin/play mid.wav; /bin/sleep 1; echo ended'\r")
             out = g.console.receive(20, b"\nended")
             g.console.send(b"\x01x")
             g.console.receive()

@@ -61,5 +61,5 @@ The SDL3 test has more:
 
 The tone of SDL3 and SDL2 is 4096 samples at 22050 Hz. The harness measures the signal in QEMU's capture of the HDA output, from the
 first to the last sample over 500, and it has to be as long as the tone within 5 ms. The tests keep the device open for 300 ms after
-the tone: when it closes at once, the last 6 ms are missing in the capture. That happens without SDL too (`aplay --tone 441 500` in the
+the tone: when it closes at once, the last 6 ms are missing in the capture. That happens without SDL too (`play --tone 441 500` in the
 guest leaves 480 ms), between the HDA driver and QEMU, and is not solved yet.

@@ -62,8 +62,8 @@ echo boost 0 > /dev/snd/controlC0
 echo boost 10 > /dev/snd/controlC0
 /ext2/bin/arecord -c 0 -w 2 -d 3 /ext2/tmp/boost.wav
 echo boost 0 > /dev/snd/controlC0
-/ext2/bin/aplay /ext2/tmp/plain.wav
-/ext2/bin/aplay /ext2/tmp/boost.wav
+/ext2/bin/play /ext2/tmp/plain.wav
+/ext2/bin/play /ext2/tmp/boost.wav
 ```
 
 When saving a WAV, the recorder requires a new filename and reports the highest magnitude on

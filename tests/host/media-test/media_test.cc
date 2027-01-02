@@ -3,14 +3,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "media/media.h"
+#include "media/audio_mux.h"
 #include "common/pcm_convert.h"
+#include "snd/audio_codec.h"
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sys/socket.h>
 #include <thread>
 #include <vector>
+
+namespace usr {
+void* malloc(size_t n) { return ::malloc(n); }
+void free(void* p) { ::free(p); }
+} // namespace usr
 
 namespace {
 
@@ -1057,6 +1065,208 @@ void test_yuy2_layout() {
     CHECK(!media::yuy2_layout(UINT32_MAX, 1, 0, SIZE_MAX, stride));
 }
 
+void test_audio_codec_mux() {
+    auto& mux = media::AudioCodecMux::instance();
+    const KrnlAudioCodecOps* ops = krnl_audio_codec_ops();
+    CHECK(ops != nullptr && ops->abi_version == kKrnlAudioCodecAbiVersion);
+
+    // 1. Verify codec list reports built-in containers, codecs, and synth backends
+    char list_buf[1024]{};
+    CHECK(ops->list_codecs(list_buf, sizeof(list_buf)) > 0);
+    CHECK(std::strstr(list_buf, "wav") != nullptr);
+    CHECK(std::strstr(list_buf, "aiff") != nullptr);
+    CHECK(std::strstr(list_buf, "au") != nullptr);
+    CHECK(std::strstr(list_buf, "flac") != nullptr);
+    CHECK(std::strstr(list_buf, "adts") != nullptr);
+    CHECK(std::strstr(list_buf, "midi") != nullptr);
+    CHECK(std::strstr(list_buf, "opus") != nullptr);
+
+    // 2. AIFF (16-bit big-endian stereo PCM at 44100 Hz)
+    {
+        std::vector<uint8_t> aiff;
+        auto push_str = [&](const char* s) { aiff.insert(aiff.end(), s, s + 4); };
+        auto push_be16 = [&](uint16_t x) { uint8_t b[2]; abi::wr_be16(b, x); aiff.insert(aiff.end(), b, b + 2); };
+        constexpr uint32_t kFrames = 128;
+        const uint32_t ssnd_payload = 8 + kFrames * 4;
+        const uint32_t form_sz = 4 + (8 + 18) + (8 + ssnd_payload);
+        push_str("FORM"); push_be32(aiff, form_sz); push_str("AIFF");
+        push_str("COMM"); push_be32(aiff, 18);
+        push_be16(2);              // channels
+        push_be32(aiff, kFrames);  // frames
+        push_be16(16);             // sample size
+        // 80-bit IEEE 754 extended for 44100.0: exp=0x400E (16383+15), mantissa=44100<<48 = 0xAC44000000000000
+        push_be16(0x400Eu);
+        push_be32(aiff, 0xAC440000u);
+        push_be32(aiff, 0x00000000u);
+        push_str("SSND"); push_be32(aiff, ssnd_payload);
+        push_be32(aiff, 0); push_be32(aiff, 0);
+        for (uint32_t i = 0; i < kFrames; ++i) {
+            const int16_t v = (i & 1) ? 12000 : -12000;
+            push_be16(static_cast<uint16_t>(v));
+            push_be16(static_cast<uint16_t>(-v));
+        }
+
+        CHECK(media::detect_container(aiff.data(), aiff.size()) == media::ContainerId::Aiff);
+        KrnlAudioInfo info{};
+        void* s = ops->open_mem(aiff.data(), aiff.size(), "aiff", nullptr, &info);
+        CHECK(s != nullptr);
+        if (s) {
+            CHECK(std::strcmp(info.container, "aiff") == 0);
+            CHECK(std::strcmp(info.codec, "pcm_s16be") == 0);
+            CHECK(info.sample_rate == 44100 && info.channels == 2);
+            int16_t out[kFrames * 2]{};
+            CHECK(ops->read_s16le(s, out, kFrames, 44100, 2) == kFrames);
+            CHECK(out[0] < -11900 && out[1] > 11900 && out[2] > 11900 && out[3] < -11900);
+            CHECK(ops->read_s16le(s, out, kFrames, 44100, 2) == 0);
+            ops->close(s);
+        }
+    }
+
+    // 3. Sun/NeXT AU (16-bit big-endian mono PCM at 22050 Hz -> resampled streaming to 48000 Hz stereo)
+    {
+        std::vector<uint8_t> au;
+        constexpr uint32_t kFrames = 2205; // 100 ms at 22050 Hz
+        au.insert(au.end(), {'.', 's', 'n', 'd'});
+        push_be32(au, 24);
+        push_be32(au, kFrames * 2);
+        push_be32(au, 3); // 16-bit BE linear PCM
+        push_be32(au, 22050);
+        push_be32(au, 1);
+        for (uint32_t i = 0; i < kFrames; ++i) {
+            const int16_t v = static_cast<int16_t>(10000.0 * std::sin(2.0 * 3.14159265358979 * 440.0 * i / 22050.0));
+            uint8_t b[2]; abi::wr_be16(b, static_cast<uint16_t>(v));
+            au.insert(au.end(), b, b + 2);
+        }
+
+        CHECK(media::detect_container(au.data(), au.size()) == media::ContainerId::Au);
+        auto s = mux.open_memory(au.data(), au.size(), "au");
+        CHECK(s != nullptr);
+        if (s) {
+            CHECK(std::strcmp(s->info().container, "au") == 0);
+            CHECK(s->info().sample_rate == 22050 && s->info().channels == 1);
+            size_t total_out = 0;
+            int16_t chunk[256 * 2];
+            while (size_t got = s->read_s16le(chunk, 256, 48000, 2)) {
+                total_out += got;
+                // Mono->stereo upmix must produce identical L/R channels
+                CHECK(chunk[0] == chunk[1]);
+            }
+            // Expect ~4800 frames (100 ms at 48 kHz)
+            CHECK(total_out >= 4750 && total_out <= 4850);
+        }
+    }
+
+    // 4. Raw ADTS AAC stream (encoded by AacAudioEncoder with ADTS header -> mux open_memory)
+    {
+        media::AacAudioEncoder aac_enc;
+        media::AudioEncoderConfig aecfg;
+        aecfg.sample_rate = 48000; aecfg.channels = 2; aecfg.bitrate_kbps = 128;
+        CHECK(aac_enc.open(aecfg));
+        std::vector<float> pcm(1024 * 2, 0.25f);
+        media::Packet p1, p2;
+        CHECK(aac_enc.encode(pcm.data(), 1024, 0, p1, true));
+        CHECK(aac_enc.encode(pcm.data(), 1024, 21333, p2, true));
+        std::vector<uint8_t> adts = p1.data;
+        adts.insert(adts.end(), p2.data.begin(), p2.data.end());
+
+        CHECK(media::detect_container(adts.data(), adts.size()) == media::ContainerId::Adts);
+        auto s = mux.open_memory(adts.data(), adts.size(), "aac");
+        CHECK(s != nullptr);
+        if (s) {
+            CHECK(std::strcmp(s->info().container, "adts") == 0);
+            CHECK(std::strcmp(s->info().codec, "aac") == 0);
+            CHECK(s->info().sample_rate == 48000 && s->info().channels == 2);
+            int16_t out[1024 * 2];
+            size_t total = 0;
+            while (size_t got = s->read_s16le(out, 512, 48000, 2)) total += got;
+            CHECK(total == 2048);
+        }
+    }
+
+    // 5. Standard MIDI File (.mid) synthesized through AudioCodecMux via libsndsynth
+    {
+        std::vector<uint8_t> mid;
+        // MThd: format 0, 1 track, 480 ticks/quarter
+        mid.insert(mid.end(), {'M','T','h','d', 0,0,0,6, 0,0, 0,1, 0x01,0xE0});
+        // MTrk: note on C4 (60) vel 100, delta 120 ticks, note off C4, end of track
+        const uint8_t trk[] = {
+            0x00, 0x90, 60, 100,
+            0x78, 0x80, 60, 0,
+            0x00, 0xFF, 0x2F, 0x00
+        };
+        mid.insert(mid.end(), {'M','T','r','k'});
+        push_be32(mid, sizeof(trk));
+        mid.insert(mid.end(), trk, trk + sizeof(trk));
+
+        auto s = mux.open_memory(mid.data(), mid.size(), "mid");
+        CHECK(s != nullptr);
+        if (s) {
+            CHECK(std::strcmp(s->info().container, "midi") == 0);
+            CHECK(s->info().sample_rate == 44100 && s->info().channels == 2);
+            CHECK((s->info().flags & kKrnlAudioSynthesized) != 0);
+            int16_t buf[512 * 2];
+            size_t total = 0;
+            int32_t peak = 0;
+            while (size_t got = s->read_s16le(buf, 512, 44100, 2)) {
+                total += got;
+                for (size_t i = 0; i < got * 2; ++i) {
+                    const int32_t a = buf[i] < 0 ? -buf[i] : buf[i];
+                    if (a > peak) peak = a;
+                }
+                if (total > 88200) break;
+            }
+            CHECK(total >= 5000 && peak > 100);
+        }
+    }
+
+    // 6. Runtime custom audio codec plugin registration & dispatch
+    {
+        struct FakeHandle { size_t left = 64; };
+        static const KrnlAudioDecoderPlugin kFakePlugin{
+            .abi_version = kKrnlAudioCodecAbiVersion,
+            .name = "mockfmt",
+            .formats = "mck",
+            .probe = [](const uint8_t* d, size_t n, const char*) -> bool {
+                return n >= 4 && std::memcmp(d, "MCK1", 4) == 0;
+            },
+            .open = [](const uint8_t*, size_t, const char*, KrnlAudioInfo* out) -> void* {
+                if (out) {
+                    std::strcpy(out->container, "mock");
+                    std::strcpy(out->codec, "mock_pcm");
+                    out->sample_rate = 48000;
+                    out->channels = 1;
+                    out->bits_per_sample = 16;
+                }
+                return new FakeHandle{};
+            },
+            .read_f32 = [](void* h, float* dst, size_t max_frames) -> size_t {
+                auto* fh = static_cast<FakeHandle*>(h);
+                const size_t n = std::min(fh->left, max_frames);
+                for (size_t i = 0; i < n; ++i) dst[i] = 0.5f;
+                fh->left -= n;
+                return n;
+            },
+            .seek_us = nullptr,
+            .close = [](void* h) { delete static_cast<FakeHandle*>(h); },
+        };
+        CHECK(ops->register_plugin(&kFakePlugin));
+        const uint8_t raw[8] = {'M','C','K','1', 0,0,0,0};
+        KrnlAudioInfo pinfo{};
+        void* ps = ops->open_mem(raw, sizeof(raw), "mck", nullptr, &pinfo);
+        CHECK(ps != nullptr);
+        if (ps) {
+            CHECK(std::strcmp(pinfo.codec, "mock_pcm") == 0);
+            int16_t out[64]{};
+            CHECK(ops->read_s16le(ps, out, 64, 48000, 1) == 64);
+            CHECK(out[0] > 16000 && out[0] < 16500);
+            ops->close(ps);
+        }
+        char pbuf[1024]{};
+        ops->list_codecs(pbuf, sizeof(pbuf));
+        CHECK(std::strstr(pbuf, "mockfmt(mck)") != nullptr);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1071,6 +1281,7 @@ int main() {
     test_h264_video_decoder();
     test_vp9_and_av1_video_decoders();
     test_capture_encode_mux_rtmp_webrtc();
+    test_audio_codec_mux();
     std::printf("krnl/lib/media tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -119,7 +119,7 @@ with a simulated regulator, clock and sensors.
 Set `pine_audio` to `1` before running `boot` in the bundled U-Boot, or add
 `pine.audio=1` to the kernel command line. This enables the 3.5 mm output
 through the A64 codec. `snd-srv` reports `drv=sun50i-a64-headphone` in
-`/dev/snd/controlC0`. Use `aplay` with a WAV file to test stereo playback.
+`/dev/snd/controlC0`. Use `play` with any supported audio file to test stereo playback.
 The hardware stream uses 48 kHz signed 16-bit stereo PCM. `snd-srv` converts
 other supported PCM formats to that stream.
 

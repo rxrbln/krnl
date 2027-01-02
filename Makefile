@@ -928,7 +928,7 @@ RIVR_NAMES := $(sort $(basename $(notdir $(wildcard rivr/tests/tools/*.rv))))
 RIVR_ALTERNATES := chgrp chown df id ifconfig swapon top
 RIVR_TOOLS := $(filter-out $(RIVR_ALTERNATES),$(RIVR_NAMES))
 RIVR_ALIASES := $(addsuffix -rivr,$(filter $(RIVR_ALTERNATES),$(RIVR_NAMES)))
-KRNL_RIVR_TOOLS := httpget tftp httpsget aplay radplay poweroff reboot lsusb
+KRNL_RIVR_TOOLS := httpget tftp httpsget radplay poweroff reboot lsusb
 ifneq ($(filter x86 x86_64 aarch64,$(ARCH)),)
 KRNL_RIVR_TOOLS += kexec
 endif
@@ -969,7 +969,7 @@ ifeq ($(ARCH),i860)
 EXT2_CXX_TOOLS += fptest
 endif
 
-EXT2_CXX_TOOLS += trace perf midplay
+EXT2_CXX_TOOLS += trace perf midplay play
 EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(RIVR_ALIASES) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
 ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_stat.elf
@@ -1444,7 +1444,7 @@ endif
 IMAGE_DIR := build/$(ARCH)/image
 EXT2_SIZE_MIB := $(if $(filter hppa64,$(ARCH)),64,$(if $(RIVR_TARGET),48,32))
 ifneq ($(ARCH),sparc64)
-EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libsndsynth.so
+EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libsndsynth.so build/$(ARCH)/libaudiocodec.so
 ifeq ($(TEST_IMAGE),1)
 EXT2_SHARED_LIBS += build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
 EXT2_DYN_BINS := $(USER_DIR)/dltest.elf
@@ -2739,6 +2739,39 @@ $(SNDSYNTH_LIB): $(SNDSYNTH_OBJS)
 	rm -f $@
 	$(AR) rcs $@ $(SNDSYNTH_OBJS)
 
+AUDIOCODEC_HDRS := include/snd/audio_codec.h include/snd/synth_plugin.h $(wildcard lib/media/*.h) $(ABI_HDRS) $(LIBC_HDRS) $(LIBCXX_HEADERS)
+AUDIOCODEC_LIB := build/$(ARCH)/libaudiocodec.a
+LIBCXX_PIC_OBJS := $(PIC_DIR)/libcxx_new.o $(PIC_DIR)/libcxx_cxa_abi.o $(PIC_DIR)/libcxx_stdexcept.o
+
+$(PIC_DIR)/libcxx_new.o: user/libcxx/new.cc $(LIBCXX_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/c++ -Iinclude/libc -c $< -o $@
+
+$(PIC_DIR)/libcxx_cxa_abi.o: user/libcxx/cxa_abi.cc user/libc/lock.h $(LIBCXX_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/c++ -Iinclude/libc -c $< -o $@
+
+$(PIC_DIR)/libcxx_stdexcept.o: user/libcxx/stdexcept.cc $(LIBCXX_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/c++ -Iinclude/libc -c $< -o $@
+
+$(PIC_DIR)/audiocodec_mux.o: lib/media/audio_mux.cc $(AUDIOCODEC_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/c++ -Iinclude/libc -DKRNL_HAVE_SNDSYNTH=1 -c $< -o $@
+
+build/$(ARCH)/libaudiocodec.so: $(PIC_DIR)/audiocodec_mux.o $(LIBCXX_PIC_OBJS) build/$(ARCH)/libsndsynth.so build/$(ARCH)/libc.so
+	@mkdir -p $(dir $@)
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libaudiocodec.so -nostdlib -o $@ $(PIC_DIR)/audiocodec_mux.o $(LIBCXX_PIC_OBJS) $(if $(filter hppa64,$(ARCH)),$(USER_DIR)/libusr_milli_hppa64.o) build/$(ARCH)/libsndsynth.so build/$(ARCH)/libc.so
+
+$(USER_DIR)/audiocodec_mux.o: lib/media/audio_mux.cc $(AUDIOCODEC_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(LIBCXX_CXXFLAGS) -DKRNL_HAVE_SNDSYNTH=1 -c $< -o $@
+
+$(AUDIOCODEC_LIB): $(USER_DIR)/audiocodec_mux.o
+	@mkdir -p $(dir $@)
+	rm -f $@
+	$(AR) rcs $@ $^
+
 LIBFOO_GD :=
 ifeq ($(ARCH),i860)
 LIBFOO_GD := $(PIC_DIR)/libfoo_gd.o
@@ -3158,6 +3191,11 @@ $(USER_DIR)/ext2_midplay.elf: user/ext2bin/midplay.cc include/snd/synth_plugin.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_midplay.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_midplay.o $(SNDSYNTH_LIB) $(LIBC_LIB) $(USER_LIB)
+
+$(USER_DIR)/ext2_play.elf: user/ext2bin/play.cc include/snd/audio_codec.h user/common/pcm_stream.h $(AUDIOCODEC_LIB) $(SNDSYNTH_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_play.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_play.o $(AUDIOCODEC_LIB) $(SNDSYNTH_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

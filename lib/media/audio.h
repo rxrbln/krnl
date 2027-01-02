@@ -32,6 +32,7 @@ public:
         if (stream_.channels == 0 || stream_.sample_rate == 0) return false;
         switch (stream_.codec) {
         case CodecId::PcmU8:
+        case CodecId::PcmS8:
         case CodecId::PcmS16LE:
         case CodecId::PcmS16BE:
         case CodecId::PcmS24LE:
@@ -82,6 +83,10 @@ public:
         case CodecId::PcmU8:
             return push_sample_bytes(1, [](const uint8_t* s) -> float {
                 return (static_cast<int>(s[0]) - 128) / 128.0f;
+            });
+        case CodecId::PcmS8:
+            return push_sample_bytes(1, [](const uint8_t* s) -> float {
+                return static_cast<float>(static_cast<int8_t>(s[0])) / 128.0f;
             });
         case CodecId::PcmS16LE:
             return push_sample_bytes(2, [](const uint8_t* s) -> float {

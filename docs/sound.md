@@ -67,6 +67,16 @@ two operators each on an emulated OPL3: the 128 instruments and the drums of Gen
 bend and its range, vibrato and the pedal. Bytes play in the distances in which they came. The instruments
 (`gm_bank.h`) have been made for it; `tests/host/snd-test/build.sh --instruments` measures their loudness and pitch.
 
+## Central Audio Codec Multiplexer (`libaudiocodec`) & `play`
+
+`libaudiocodec` (`/lib/libaudiocodec.so`, `include/snd/audio_codec.h`, `lib/media/audio_mux.h`) provides a unified system-wide audio decoding and format multiplexing interface for any program. It automatically detects and decodes:
+
+- Containers: WAV, AIFF/AIFF-C, Sun/NeXT AU, native FLAC, raw ADTS AAC, MP4/M4A/MOV/fMP4, WebM/MKV/MKA, Ogg, Standard MIDI (`.mid`), and raw OPL3 register streams (`.opl`).
+- Codecs: PCM (U8/S8/S16/S24/S32/F32/F64), µ-law, A-law, IMA-ADPCM, FLAC, AAC-LC, Opus, and synthesized MIDI (SoundFont 2 or OPL3 fallback) / OPL3 via `libsndsynth`.
+- Drop-in decoder plugins: shared libraries in `/lib/audio/*.so` exporting `krnl_audio_codec_plugin()` (`KrnlAudioDecoderPlugin`) or registered at runtime via `KrnlAudioCodecOps::register_plugin`.
+
+`play` (`user/ext2bin/play.cc`) uses `libaudiocodec` to play any supported audio file on `/dev/snd/pcmC<N>D0p` (negotiating native sample rate/channels first and falling back to resampled output if needed), and also supports `--codecs`, `--tone [FREQ] [MS]`, `--ctl [VOL]`, `--seq [FREQ] [MS]`, and `--selftest`.
+
 ## Tests
 
 `tests/host/snd-test/build.sh` tests conversion, mixing and the synthesizers on the host. `scripts/test-snd.py` plays
