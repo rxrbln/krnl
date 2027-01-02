@@ -235,6 +235,17 @@ template <class _Key, class _Val, class _KeyOfVal, class _Hash, class _KeyEq> cl
 
     size_type count(const _Key& __k) const { return __count_key(__k); }
 
+    pair<iterator, iterator> equal_range(const _Key& __k) {
+        const iterator __first = find(__k);
+        iterator __last = __first;
+        while (__last != end() && __eq_(__key(__last.__ptr), __k)) ++__last;
+        return {__first, __last};
+    }
+    pair<const_iterator, const_iterator> equal_range(const _Key& __k) const {
+        const pair<iterator, iterator> __r = const_cast<__hash_table*>(this)->equal_range(__k);
+        return {const_iterator(__r.first), const_iterator(__r.second)};
+    }
+
     template <class... _Args> pair<iterator, bool> __emplace_unique(_Args&&... __args) {
         __node* __n = new __node(0, forward<_Args>(__args)...);
         const _Key& __k = _KeyOfVal()(__n->__val);
@@ -263,8 +274,11 @@ template <class _Key, class _Val, class _KeyOfVal, class _Hash, class _KeyEq> cl
         __n->__hash = __h;
         __maybe_rehash();
         size_t __b = __h % __bucket_count_;
-        __n->__next = __buckets_[__b];
-        __buckets_[__b] = __n;
+        __node** __at = &__buckets_[__b]; // beside its equals: they are one range
+        while (*__at && !((*__at)->__hash == __h && __eq_(__key(*__at), __key(__n)))) __at = &(*__at)->__next;
+        if (!*__at) __at = &__buckets_[__b];
+        __n->__next = *__at;
+        *__at = __n;
         ++__size_;
         return iterator(__buckets_, __bucket_count_, __b, __n);
     }

@@ -199,6 +199,8 @@ class unordered_multimap {
     iterator find(const _Key& __k) { return __tbl_.find(__k); }
     const_iterator find(const _Key& __k) const { return __tbl_.find(__k); }
     size_type count(const _Key& __k) const { return __tbl_.count(__k); }
+    pair<iterator, iterator> equal_range(const _Key& __k) { return __tbl_.equal_range(__k); }
+    pair<const_iterator, const_iterator> equal_range(const _Key& __k) const { return __tbl_.equal_range(__k); }
     void swap(unordered_multimap& __o) noexcept { __tbl_.swap(__o.__tbl_); }
 };
 

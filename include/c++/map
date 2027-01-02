@@ -117,6 +117,24 @@ class map {
     template <class... _Args> pair<iterator, bool> emplace(_Args&&... __args) {
         return __tree_.__emplace_unique(forward<_Args>(__args)...);
     }
+    template <class... _Args> pair<iterator, bool> try_emplace(const _Key& __k, _Args&&... __args) {
+        if (iterator __it = find(__k); __it != end()) return {__it, false};
+        return __tree_.__emplace_unique(piecewise_construct, forward_as_tuple(__k), forward_as_tuple(forward<_Args>(__args)...));
+    }
+    template <class... _Args> pair<iterator, bool> try_emplace(_Key&& __k, _Args&&... __args) {
+        if (iterator __it = find(__k); __it != end()) return {__it, false};
+        return __tree_.__emplace_unique(piecewise_construct, forward_as_tuple(move(__k)), forward_as_tuple(forward<_Args>(__args)...));
+    }
+    template <class _M> pair<iterator, bool> insert_or_assign(const _Key& __k, _M&& __obj) {
+        const pair<iterator, bool> __r = try_emplace(__k, forward<_M>(__obj));
+        if (!__r.second) __r.first->second = forward<_M>(__obj);
+        return __r;
+    }
+    template <class _M> pair<iterator, bool> insert_or_assign(_Key&& __k, _M&& __obj) {
+        const pair<iterator, bool> __r = try_emplace(move(__k), forward<_M>(__obj));
+        if (!__r.second) __r.first->second = forward<_M>(__obj);
+        return __r;
+    }
 
     iterator erase(const_iterator __pos) noexcept { return __tree_.erase(__pos); }
     iterator erase(const_iterator __first, const_iterator __last) noexcept { return __tree_.erase(__first, __last); }

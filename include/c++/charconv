@@ -1,4 +1,4 @@
-// Integer std::from_chars for freestanding C++17
+// std::from_chars and std::to_chars for freestanding C++17
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -8,6 +8,7 @@
 #include <__config>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -118,6 +119,7 @@ inline from_chars_result from_chars(const char* __first, const char* __last, _In
         }
     }
     unsigned long long __acc = 0;
+    bool __fits = true;
     const char* __digits = __p;
     while (__p < __last) {
         const unsigned char __c = static_cast<unsigned char>(*__p);
@@ -126,16 +128,88 @@ inline from_chars_result from_chars(const char* __first, const char* __last, _In
         else if (__c >= 'a' && __c <= 'z') __d = static_cast<unsigned>(__c - 'a' + 10);
         else if (__c >= 'A' && __c <= 'Z') __d = static_cast<unsigned>(__c - 'A' + 10);
         if (__d >= static_cast<unsigned>(__base)) break;
-        __acc = __acc * static_cast<unsigned>(__base) + __d;
+        __fits = __fits && !__builtin_mul_overflow(__acc, static_cast<unsigned long long>(__base), &__acc) &&
+                 !__builtin_add_overflow(__acc, static_cast<unsigned long long>(__d), &__acc);
         ++__p;
     }
     if (__p == __digits) return {__first, errc::invalid_argument};
-    if constexpr (is_signed<_Int>::value) {
-        __value = __neg ? static_cast<_Int>(-static_cast<long long>(__acc)) : static_cast<_Int>(__acc);
-    } else {
-        __value = static_cast<_Int>(__acc);
-    }
+    constexpr unsigned long long __most = ~0ULL >> ((sizeof(__acc) - sizeof(_Int)) * 8 + (is_signed<_Int>::value ? 1 : 0));
+    if (!__fits || __acc > __most + (__neg ? 1 : 0)) return {__p, errc::result_out_of_range};
+    __value = static_cast<_Int>(__neg ? 0 - __acc : __acc);
     return {__p, static_cast<errc>(0)};
+}
+
+// The longest number of the format goes to strtod(), which wants an end and would take spaces, a plus and hexadecimals
+inline from_chars_result from_chars(const char* __first, const char* __last, double& __value,
+                                    chars_format __fmt = chars_format::general) noexcept {
+    const bool __hex = __fmt == chars_format::hex;
+    const unsigned __exponent = static_cast<unsigned>(__fmt) & static_cast<unsigned>(chars_format::scientific);
+    const char* __p = __first;
+    if (__p != __last && *__p == '-') ++__p;
+    const auto __word = [&](const char* __w) {
+        const char* __q = __p;
+        for (; *__w; ++__w, ++__q)
+            if (__q == __last || (*__q | 0x20) != *__w) return false;
+        __p = __q;
+        return true;
+    };
+    if (__word("infinity") || __word("inf") || __word("nan")) {
+        // an optional (...) after nan says nothing about the value
+    } else {
+        const auto __digits = [&](bool __x) {
+            const char* __from = __p;
+            for (; __p != __last; ++__p) {
+                const char __c = static_cast<char>(*__p | 0x20);
+                if (!(*__p >= '0' && *__p <= '9') && !(__x && __c >= 'a' && __c <= 'f')) break;
+            }
+            return __p != __from;
+        };
+        bool __some = __digits(__hex);
+        if (__p != __last && *__p == '.') {
+            const char* __dot = __p++;
+            if (__digits(__hex)) __some = true;
+            else if (!__some) __p = __dot;
+        }
+        if (!__some) return {__first, errc::invalid_argument};
+        const char* __mantissa = __p;
+        bool __has = false;
+        if ((__exponent || __hex) && __p != __last && (*__p | 0x20) == (__hex ? 'p' : 'e')) {
+            ++__p;
+            if (__p != __last && (*__p == '-' || *__p == '+')) ++__p;
+            __has = __digits(false);
+            if (!__has) __p = __mantissa;
+        }
+        if (__fmt == chars_format::scientific && !__has) return {__first, errc::invalid_argument};
+    }
+    const size_t __n = static_cast<size_t>(__p - __first), __sign = *__first == '-' ? 1 : 0;
+    char __near[64];
+    char* __buf = __n + 3 <= sizeof(__near) ? __near : static_cast<char*>(::malloc(__n + 3));
+    if (!__buf) return {__first, errc::result_out_of_range};
+    char* __to = __buf;
+    if (__sign) *__to++ = '-';
+    if (__hex) *__to++ = '0', *__to++ = 'x';
+    ::memcpy(__to, __first + __sign, __n - __sign);
+    __to[__n - __sign] = 0;
+    const double __v = ::strtod(__buf, nullptr);
+    if (__buf != __near) ::free(__buf);
+    bool __zero = true; // all digits of the mantissa
+    for (const char* __q = __first + __sign; __q != __p && (*__q | 0x20) != (__hex ? 'p' : 'e'); ++__q)
+        if (*__q != '0' && *__q != '.') __zero = false;
+    const bool __finite = (*(__first + __sign) >= '0' && *(__first + __sign) <= '9') || *(__first + __sign) == '.' || __hex;
+    if (__finite && ((__v == 0 && !__zero) || __v - __v != 0)) return {__p, errc::result_out_of_range};
+    __value = __v;
+    return {__p, static_cast<errc>(0)};
+}
+
+inline from_chars_result from_chars(const char* __first, const char* __last, float& __value,
+                                    chars_format __fmt = chars_format::general) noexcept {
+    double __v = 0;
+    const from_chars_result __r = from_chars(__first, __last, __v, __fmt);
+    if (__r.ec != static_cast<errc>(0)) return __r;
+    const float __f = static_cast<float>(__v);
+    if (__v - __v == 0 && (__f - __f != 0 || (__f == 0 && __v != 0))) return {__r.ptr, errc::result_out_of_range};
+    __value = __f;
+    return __r;
 }
 
 } // namespace std

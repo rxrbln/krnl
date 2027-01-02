@@ -886,3 +886,14 @@ longjmp:
 #endif
 
 .size longjmp, . - longjmp
+
+// _setjmp is the same: neither keeps the signal mask
+#if defined(__bfin__)
+.globl __setjmp
+.type __setjmp, %function
+.set __setjmp, _setjmp
+#else
+.globl _setjmp
+.type _setjmp, %function
+.set _setjmp, setjmp
+#endif

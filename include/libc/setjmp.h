@@ -14,6 +14,7 @@ extern "C" {
 typedef uint64_t jmp_buf[42] __attribute__((aligned(16)));
 
 int  setjmp(jmp_buf env) __attribute__((returns_twice));
+int  _setjmp(jmp_buf env) __attribute__((returns_twice)); // the same: neither keeps the signal mask
 void longjmp(jmp_buf env, int val) __attribute__((noreturn));
 
 #ifdef __cplusplus

@@ -333,6 +333,7 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     }
     basic_string& insert(size_type __pos, const _CharT* __s) { return insert(__pos, __s, _Traits::length(__s)); }
     basic_string& insert(size_type __pos, const basic_string& __o) { return insert(__pos, __o.__data_, __o.__size_); }
+    basic_string& insert(size_type __pos, basic_string_view<_CharT, _Traits> __sv) { return insert(__pos, __sv.data(), __sv.size()); }
     basic_string& insert(size_type __pos, size_type __n, _CharT __ch) {
         if (__pos > __size_) __throw_out_of_range("basic_string::insert");
         if (__n == 0) return *this;
@@ -384,6 +385,12 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     basic_string& replace(size_type __pos, size_type __count, const basic_string& __o) {
         return replace(__pos, __count, __o.__data_, __o.__size_);
     }
+    basic_string& replace(size_type __pos, size_type __count, basic_string_view<_CharT, _Traits> __sv) {
+        return replace(__pos, __count, __sv.data(), __sv.size());
+    }
+    basic_string& replace(size_type __pos, size_type __count, size_type __n, _CharT __ch) {
+        return replace(__pos, __count, basic_string(__n, __ch));
+    }
 
     basic_string substr(size_type __pos = 0, size_type __count = npos) const {
         if (__pos > __size_) __throw_out_of_range("basic_string::substr");
@@ -421,6 +428,7 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type find(const basic_string& __o, size_type __pos = 0) const noexcept {
         return find(__o.__data_, __pos, __o.__size_);
     }
+    size_type find(basic_string_view<_CharT, _Traits> __sv, size_type __pos = 0) const noexcept { return find(__sv.data(), __pos, __sv.size()); }
     size_type find(_CharT __ch, size_type __pos = 0) const noexcept {
         if (__pos >= __size_) return npos;
         const _CharT* __p = _Traits::find(__data_ + __pos, __size_ - __pos, __ch);
@@ -441,6 +449,7 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type rfind(const basic_string& __o, size_type __pos = npos) const noexcept {
         return rfind(__o.__data_, __pos, __o.__size_);
     }
+    size_type rfind(basic_string_view<_CharT, _Traits> __sv, size_type __pos = npos) const noexcept { return rfind(__sv.data(), __pos, __sv.size()); }
     size_type rfind(_CharT __ch, size_type __pos = npos) const noexcept {
         if (__size_ == 0) return npos;
         size_type __i = (__pos < __size_) ? __pos : (__size_ - 1);
@@ -463,6 +472,7 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type find_first_of(const basic_string& __o, size_type __pos = 0) const noexcept {
         return find_first_of(__o.__data_, __pos, __o.__size_);
     }
+    size_type find_first_of(basic_string_view<_CharT, _Traits> __sv, size_type __pos = 0) const noexcept { return find_first_of(__sv.data(), __pos, __sv.size()); }
     size_type find_first_of(_CharT __ch, size_type __pos = 0) const noexcept { return find(__ch, __pos); }
 
     size_type find_last_of(const _CharT* __s, size_type __pos, size_type __n) const noexcept {
@@ -480,6 +490,7 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type find_last_of(const basic_string& __o, size_type __pos = npos) const noexcept {
         return find_last_of(__o.__data_, __pos, __o.__size_);
     }
+    size_type find_last_of(basic_string_view<_CharT, _Traits> __sv, size_type __pos = npos) const noexcept { return find_last_of(__sv.data(), __pos, __sv.size()); }
     size_type find_last_of(_CharT __ch, size_type __pos = npos) const noexcept { return rfind(__ch, __pos); }
 
     size_type find_first_not_of(const _CharT* __s, size_type __pos, size_type __n) const noexcept {
@@ -494,6 +505,7 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type find_first_not_of(const basic_string& __o, size_type __pos = 0) const noexcept {
         return find_first_not_of(__o.__data_, __pos, __o.__size_);
     }
+    size_type find_first_not_of(basic_string_view<_CharT, _Traits> __sv, size_type __pos = 0) const noexcept { return find_first_not_of(__sv.data(), __pos, __sv.size()); }
     size_type find_first_not_of(_CharT __ch, size_type __pos = 0) const noexcept {
         for (size_type __i = __pos; __i < __size_; ++__i) {
             if (!_Traits::eq(__data_[__i], __ch)) return __i;
@@ -516,6 +528,7 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     size_type find_last_not_of(const basic_string& __o, size_type __pos = npos) const noexcept {
         return find_last_not_of(__o.__data_, __pos, __o.__size_);
     }
+    size_type find_last_not_of(basic_string_view<_CharT, _Traits> __sv, size_type __pos = npos) const noexcept { return find_last_not_of(__sv.data(), __pos, __sv.size()); }
     size_type find_last_not_of(_CharT __ch, size_type __pos = npos) const noexcept {
         if (__size_ == 0) return npos;
         size_type __i = (__pos < __size_) ? __pos : (__size_ - 1);

@@ -818,6 +818,36 @@ _OutputIt merge(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2, 
     return merge(__f1, __l1, __f2, __l2, __out, less<>());
 }
 
+// The second part goes into a buffer, and both are merged from the end
+template <class _BidirIt, class _Comp> void inplace_merge(_BidirIt __first, _BidirIt __mid, _BidirIt __last, _Comp __comp) {
+    if (__first == __mid || __mid == __last) return;
+    typedef typename iterator_traits<_BidirIt>::value_type _Val;
+    const size_t __n = static_cast<size_t>(distance(__mid, __last));
+    allocator<_Val> __alloc;
+    _Val* const __buf = __alloc.allocate(__n);
+    _Val* __end = __buf;
+    for (_BidirIt __it = __mid; __it != __last; ++__it) ::new (static_cast<void*>(__end++)) _Val(std::move(*__it));
+    _BidirIt __l = __mid;
+    _Val* __r = __end;
+    while (__r != __buf) {
+        if (__l != __first) {
+            _BidirIt __before = __l;
+            if (__comp(*(__r - 1), *--__before)) {
+                *--__last = std::move(*__before);
+                __l = __before;
+                continue;
+            }
+        }
+        *--__last = std::move(*--__r);
+    }
+    while (__end != __buf) (--__end)->~_Val();
+    __alloc.deallocate(__buf, __n);
+}
+
+template <class _BidirIt> void inplace_merge(_BidirIt __first, _BidirIt __mid, _BidirIt __last) {
+    inplace_merge(__first, __mid, __last, less<>());
+}
+
 template <class _InputIt1, class _InputIt2, class _OutputIt, class _Comp>
 _OutputIt set_union(_InputIt1 __f1, _InputIt1 __l1, _InputIt2 __f2, _InputIt2 __l2, _OutputIt __out, _Comp __comp) {
     while (__f1 != __l1 && __f2 != __l2) {

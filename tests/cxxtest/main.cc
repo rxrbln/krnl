@@ -8,10 +8,12 @@ static_assert(std::numeric_limits<wchar_t>::min() == (wchar_t(-1) < 0 ? -__WCHAR
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cassert>
 #include <cctype>
 #include <cfenv>
 #include <cfloat>
+#include <charconv>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -415,6 +417,27 @@ void test_streams_and_math() {
     CHECK(std::abs(std::sqrt(9.0) - 3.0) < 1e-9);
 }
 
+// What GNU's library answers as well
+template <class I> int fc(const char* s, I& v) { std::string_view t(s); auto r = std::from_chars(t.data(), t.data() + t.size(), v); return static_cast<int>(r.ec) * 1000 + int(r.ptr - t.data()); }
+void test_newer_members() {
+    std::vector<std::pair<int, int>> v, w; unsigned x = 1; auto lt = [](auto& a, auto& b) { return a.first < b.first; };
+    for (int n = 0; n < 300; ++n) for (int m : {0, n / 3, n}) {
+        v.clear(); for (int i = 0; i < n; ++i) v.push_back({int((x = x * 1103515245 + 12345) >> 20 & 31), i});
+        w = v; std::stable_sort(v.begin(), v.begin() + m, lt); std::stable_sort(v.begin() + m, v.end(), lt);
+        std::inplace_merge(v.begin(), v.begin() + m, v.end(), lt); std::stable_sort(w.begin(), w.end(), lt); if (v != w) CHECK(!"inplace_merge");
+    }
+    std::unordered_multimap<int, int> u; for (int i = 0; i < 2000; ++i) u.emplace(i % 37 * 16, i);
+    for (int k = 0; k < 37; ++k) { int n = 0; long s = 0; for (auto [a, b] = u.equal_range(k * 16); a != b; ++a) { ++n; s += a->second; CHECK(a->first == k * 16); } CHECK(n == int(u.count(k * 16)) && n >= 54 && s > 0); }
+    { auto [a, b] = u.equal_range(5); CHECK(a == b && a == u.end()); }
+    std::map<int, std::string> m; CHECK(m.try_emplace(1, "a").second && !m.try_emplace(1, "b").second && m[1] == "a"); CHECK(!m.insert_or_assign(1, "c").second && m[1] == "c" && m.insert_or_assign(2, "d").second);
+    std::string s = "abcabc"; std::string_view sv = "bc"; CHECK(s.find(sv) == 1 && s.find(sv, 2) == 4 && s.rfind(sv) == 4 && s.find_first_of(sv) == 1 && s.find_last_not_of(sv) == 3); s.replace(1, 2, sv.substr(1)); CHECK(s == "acabc"); s.insert(1, sv); CHECK(s == "abccabc");
+    int i = 7; CHECK(fc("2147483647", i) == 10 && i == INT_MAX); CHECK(fc("-2147483648x", i) == 11 && i == INT_MIN); i = 7; CHECK(fc("2147483648", i) == 34010 && i == 7); CHECK(fc("-2147483649", i) == 34011); CHECK(fc("99999999999999999999999z", i) == 34023); CHECK(fc("+1", i) == 22000);
+    uint8_t c = 1; CHECK(fc("255", c) == 3 && c == 255); CHECK(fc("256", c) == 34003); int64_t l; CHECK(fc("-9223372036854775808", l) == 20 && l == INT64_MIN); CHECK(fc("9223372036854775808", l) == 34019); uint64_t q; CHECK(fc("18446744073709551615", q) == 20 && q == UINT64_MAX); CHECK(fc("18446744073709551616", q) == 34020);
+    double d = 5; CHECK(fc("1.5e3x", d) == 5 && d == 1500); CHECK(fc("1e", d) == 1 && d == 1); CHECK(fc(".5", d) == 2 && d == .5); CHECK(fc("5.", d) == 2 && d == 5); CHECK(fc("-.e", d) == 22000); CHECK(fc(" 1", d) == 22000); CHECK(fc("+1", d) == 22000); CHECK(fc("0x10", d) == 1 && d == 0); CHECK(fc("1e999", d) == 34005); CHECK(fc("1e-999", d) == 34006); CHECK(fc("-0.0", d) == 4 && d == 0); CHECK(fc("-inf", d) == 4 && d < -1e308); CHECK(fc("nan", d) == 3 && d != d); CHECK(fc("infin", d) == 3);
+    d = 0; std::string lng = "0." + std::string(200, '0') + "1e201"; CHECK(fc(lng.c_str(), d) == int(lng.size()) && d == 1); float f = 2; CHECK(fc("1e39", f) == 34004 && f == 2); CHECK(fc("0.1", f) == 3 && f == .1f);
+    std::bitset<70> b(5); b <<= 66; CHECK(b.count() == 2 && b[66] && b[68]); b >>= 65; CHECK(b == std::bitset<70>(10)); b = ~b; CHECK(b.count() == 68 && !b.all() && b.any()); b.set(); CHECK(b.all()); b <<= 69; CHECK(b.count() == 1 && b.test(69)); CHECK(std::bitset<5>("10110").to_string() == "10110" && std::bitset<5>("10110").to_ulong() == 22); CHECK((std::bitset<4>(3) ^ std::bitset<4>(6)) == std::bitset<4>(5));
+}
+
 } // namespace
 
 extern "C" int main() {
@@ -432,6 +455,7 @@ extern "C" int main() {
     test_algorithm_numeric();
     test_memory_functional_tuple();
     test_streams_and_math();
+    test_newer_members();
 
     if (g_fails == 0) {
         std::cout << "[cxxtest] ALL PASS" << std::endl;
