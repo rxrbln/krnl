@@ -187,12 +187,13 @@ public:
         int spread;
         const int* tf; // change of the time/frequency resolution
         int bits;      // of the frame, 1/8 bits
+        bool mono;     // output: channels of opposite signs would cancel each other (RFC 8251, section 10)
     };
 
     // x[c] + (kEdges[band] << lm) gets a vector of norm 1 for each channel and band, masks[c][band] the blocks that are not 0.
     void decode(RangeDecoder& rd, const Frame& f, const Allocation& a, int channels, float* const x[2],
                 uint8_t (*masks)[kBands], uint32_t& seed) {
-        rd_ = &rd, seed_ = &seed, spread_ = f.spread, intensity_ = a.intensity;
+        rd_ = &rd, seed_ = &seed, spread_ = f.spread, intensity_ = a.intensity, mono_ = f.mono;
         const int lm = f.lm, blocks = f.transient ? 1 << lm : 1;
         int balance = a.balance, source = 0;
         bool dual = a.dual, move = true;
@@ -306,7 +307,7 @@ private:
             }
             r.angle = angle * 16384 / steps;
         } else if (stereo) {
-            r.invert = bits > 16 && left_ > 16 && rd_->bit_logp(2);
+            r.invert = bits > 16 && left_ > 16 && rd_->bit_logp(2) && !mono_;
         }
         r.used = rd_->tell_frac() - tell;
         bits -= r.used;
@@ -602,6 +603,7 @@ private:
     RangeDecoder* rd_ = nullptr;
     uint32_t* seed_ = nullptr;
     int spread_ = 0, intensity_ = 0, left_ = 0;
+    bool mono_ = false;
     float fold_[2][100 << kMaxLm] = {};
     float scratch_[22 << kMaxLm] = {}, temp_[22 << kMaxLm] = {};
 };

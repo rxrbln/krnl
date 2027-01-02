@@ -21,6 +21,7 @@ struct Stream {
     int ms;
     int pad = 0;  // bytes of padding
     int lose = 0; // every so many packets
+    int output = 0; // channels of the decoder, 0: as coded
 };
 
 const Stream kStreams[] = {
@@ -32,6 +33,19 @@ const Stream kStreams[] = {
     {"celt-nb-stereo-40ms", OPUS_APPLICATION_AUDIO, 2, 24, 16, OPUS_BANDWIDTH_NARROWBAND, 1002, false, 160},
     {"celt-fb-stereo-60ms-pad", OPUS_APPLICATION_AUDIO, 2, 64, 24, OPUS_BANDWIDTH_FULLBAND, 1002, true, 120, 300},
     {"celt-fb-mono-lost", OPUS_APPLICATION_AUDIO, 1, 48, 8, OPUS_BANDWIDTH_FULLBAND, 1002, false, 200, 0, 5},
+    {"celt-fb-stereo-to-mono", OPUS_APPLICATION_AUDIO, 2, 40, 8, OPUS_BANDWIDTH_FULLBAND, 1002, false, 120, 0, 0, 1},
+    {"silk-nb-mono-20ms", OPUS_APPLICATION_VOIP, 1, 12, 8, OPUS_BANDWIDTH_NARROWBAND, 1000, false, 200},
+    {"silk-mb-stereo-10ms", OPUS_APPLICATION_VOIP, 2, 28, 4, OPUS_BANDWIDTH_MEDIUMBAND, 1000, false, 120},
+    {"silk-wb-stereo-60ms", OPUS_APPLICATION_VOIP, 2, 32, 24, OPUS_BANDWIDTH_WIDEBAND, 1000, false, 240},
+    {"silk-wb-mono-40ms-low", OPUS_APPLICATION_VOIP, 1, 9, 16, OPUS_BANDWIDTH_WIDEBAND, 1000, true, 240},
+    {"silk-wb-stereo-to-mono", OPUS_APPLICATION_VOIP, 2, 28, 8, OPUS_BANDWIDTH_WIDEBAND, 1000, false, 160, 0, 0, 1},
+    {"hybrid-swb-mono-10ms", OPUS_APPLICATION_VOIP, 1, 28, 4, OPUS_BANDWIDTH_SUPERWIDEBAND, 1001, false, 120},
+    {"hybrid-fb-stereo-20ms", OPUS_APPLICATION_VOIP, 2, 56, 8, OPUS_BANDWIDTH_FULLBAND, 1001, false, 160},
+    {"all-modes-stereo", OPUS_APPLICATION_AUDIO, 2, 64, 8, OPUS_BANDWIDTH_FULLBAND, 0, false, 480},
+    {"all-modes-mono", OPUS_APPLICATION_VOIP, 1, 32, 8, OPUS_BANDWIDTH_FULLBAND, 0, true, 480},
+    {"silk-wb-mono-lost", OPUS_APPLICATION_VOIP, 1, 20, 8, OPUS_BANDWIDTH_WIDEBAND, 1000, false, 200, 0, 5},
+    {"hybrid-fb-stereo-lost", OPUS_APPLICATION_VOIP, 2, 56, 8, OPUS_BANDWIDTH_FULLBAND, 1001, false, 200, 0, 5},
+    {"all-modes-stereo-lost", OPUS_APPLICATION_AUDIO, 2, 64, 8, OPUS_BANDWIDTH_FULLBAND, 0, false, 480, 0, 3},
 };
 
 // A rising tone, another one in the other channel, and a burst of noise every 50 ms
@@ -63,16 +77,20 @@ int main() {
     for (const Stream& s : kStreams) {
         int e;
         OpusEncoder* enc = opus_encoder_create(48000, s.channels, s.application, &e);
-        OpusDecoder* dec = opus_decoder_create(48000, s.channels, &e);
+        const int output = s.output ? s.output : s.channels;
+        OpusDecoder* dec = opus_decoder_create(48000, output, &e);
         opus_encoder_ctl(enc, OPUS_SET_BITRATE(s.kbps * 1000));
         opus_encoder_ctl(enc, OPUS_SET_VBR(!s.cbr));
         opus_encoder_ctl(enc, OPUS_SET_BANDWIDTH(s.bandwidth));
         const int n = s.units * 120, total = s.ms * 48;
         const std::vector<float> in = sound(total + n);
-        std::vector<float> part(size_t(n * s.channels)), out(size_t(5760 * s.channels)), all;
+        std::vector<float> part(size_t(n * s.channels)), out(size_t(5760 * output)), all;
         std::printf("constexpr char kPackets%d[] =\n", index);
         for (int at = 0, k = 0; at < total; at += n, k++) {
-            opus_encoder_ctl(enc, 11002, s.mode ? s.mode : 1000 + at / 2880 % 3);
+            static constexpr int kOrder[] = {0, 1, 2, 0, 2, 1}; // every change from one mode to another
+            const int mode = s.mode ? s.mode : 1000 + kOrder[at / 2880 % 6];
+            opus_encoder_ctl(enc, 11002, mode);
+            if (!s.mode) opus_encoder_ctl(enc, OPUS_SET_BANDWIDTH(mode == 1000 ? OPUS_BANDWIDTH_WIDEBAND : s.bandwidth));
             for (int i = 0; i < n * s.channels; i++) part[size_t(i)] = in[size_t((at * s.channels + i) * (s.channels == 1 ? 2 : 1))];
             int size = opus_encode_float(enc, part.data(), n, packet.data(), 4000);
             if (size < 0) return std::fprintf(stderr, "%s: %s\n", s.name, opus_strerror(size)), 1;
@@ -82,7 +100,7 @@ int main() {
             const int got = opus_decode_float(dec, size ? packet.data() : nullptr, size, out.data(), size ? 5760 : n, 0);
             if (got != n) return std::fprintf(stderr, "%s: %d samples\n", s.name, got), 1;
             opus_decoder_ctl(dec, OPUS_GET_FINAL_RANGE(&range));
-            all.insert(all.end(), out.begin(), out.begin() + n * s.channels);
+            all.insert(all.end(), out.begin(), out.begin() + n * output);
             std::printf("    \"%x %x ", unsigned(size), unsigned(range));
             for (int i = 0; i < size; i++) std::printf("%s%02x", i && i % 56 == 0 ? "\"\n    \"" : "", packet[size_t(i)]);
             std::puts(" \"");
@@ -99,6 +117,6 @@ int main() {
     std::puts("constexpr OpusStream kOpusStreams[] = {");
     for (int i = 0; i < index; i++)
         std::printf("    {\"%s\", %d, %s, kPackets%d, kSamples%d, int(sizeof(kSamples%d) / sizeof(short))},\n", kStreams[i].name,
-                    kStreams[i].channels, kStreams[i].lose ? "false" : "true", i, i, i);
+                    kStreams[i].output ? kStreams[i].output : kStreams[i].channels, kStreams[i].lose ? "false" : "true", i, i, i);
     std::puts("};");
 }

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "media/audio_opus_celt.h"
+#include "media/audio_opus_silk.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -117,7 +118,7 @@ inline size_t split_packet(const uint8_t* data, size_t size, bool delimited, std
 
 class StreamDecoder {
 public:
-    explicit StreamDecoder(int channels) : channels_(channels), celt_(channels) {}
+    explicit StreamDecoder(int channels) : channels_(channels), celt_(channels), silk_(channels) {}
 
     int channels() const { return channels_; }
     // State of the range decoder after the last frame; an encoder has the same.
@@ -125,7 +126,9 @@ public:
 
     void reset() {
         celt_.reset();
+        silk_.reset();
         last_ = Mode::None;
+        early_ = false;
         frame_ = 960;
         final_range_ = 0;
     }
@@ -135,7 +138,6 @@ public:
         const size_t used = split_packet(data, size, delimited, frames_);
         if (!used) return 0;
         const Config c(data[0]);
-        if (c.mode != Mode::Celt) return 0; // SILK is missing
         frame_ = c.samples;
         for (const Slice& f : frames_) {
             const size_t at = out.size();
@@ -147,38 +149,141 @@ public:
 
     // Appends a replacement for a packet of this many samples that did not arrive, 0: as many as in the last frame.
     void conceal(int samples, std::vector<float>& out) {
-        for (int left = samples ? samples : frame_; left > 0;) {
-            int lm = celt::kMaxLm;
-            while (lm > 0 && celt::kShortSize << lm > left) lm--;
-            const int n = celt::kShortSize << lm;
-            const size_t at = out.size();
-            out.resize(at + size_t(n * channels_), 0.f);
-            if (last_ == Mode::Celt) celt_.conceal(lm, 0, end_band_, out.data() + at);
-            left -= n;
-        }
+        const size_t at = out.size(), n = size_t(samples ? samples : frame_);
+        out.resize(at + n * size_t(channels_));
+        replace(int(n), out.data() + at);
         final_range_ = 0;
     }
 
 private:
+    static constexpr int kFade = celt::kOverlap; // 2.5 ms
+
+    // Section 4.5: layers, and the changes between them
     void frame(const Config& c, const Slice& f, float* out) {
-        const int lm = ilog(uint32_t(c.samples / celt::kShortSize)) - 1;
+        const int n = c.samples;
         // No data means that the encoder sent nothing.
         if (f.size <= 1) {
-            if (last_ == Mode::Celt) celt_.conceal(lm, 0, end_band_, out);
+            replace(n, out);
             final_range_ = 0;
             return;
         }
-        end_band_ = c.end_band;
+        const Mode before = last_;
+        const bool was_early = early_, silk = c.mode != Mode::Celt, change = before != Mode::None && before != c.mode;
+        float old[2 * 2 * kFade], redundant[2 * 2 * kFade];
+        // Without help of the encoder the old layer goes on for a while and fades out.
+        bool leave = change && (silk ? before == Mode::Celt : !was_early);
+        const int old_size = std::min(2 * kFade, n);
+        if (leave && !silk) replace(old_size, old);
+
         RangeDecoder rd(f.data, f.size);
-        celt_.decode(rd, lm, c.channels, 0, c.end_band, out);
-        final_range_ = rd.range();
+        if (silk) {
+            const int ms = std::max(10, n / 48);
+            if (before == Mode::Celt) silk_.reset();
+            speech_.resize(size_t(ms * 48 * channels_));
+            silk_.decode(rd, c.silk_khz, c.channels, ms, speech_.data());
+        }
+
+        // Section 4.5.1: 5 ms of CELT for the change, at the end of the frame
+        bool help = false, to_silk = false;
+        size_t size = f.size, help_size = 0;
+        const bool hybrid = c.mode == Mode::Hybrid;
+        if (silk && rd.tell() + 17 + (hybrid ? 20 : 0) <= rd.bits() && (!hybrid || rd.bit_logp(12))) {
+            to_silk = rd.bit_logp(1);
+            help_size = hybrid ? rd.uint(256) + 2 : f.size - size_t(rd.tell() + 7) / 8;
+            help = help_size <= f.size && int(f.size - help_size) * 8 >= rd.tell();
+            size = help ? f.size - help_size : 0;
+            if (help) rd.shrink(help_size);
+        }
+        uint32_t help_range = 0;
+        const auto decode_help = [&] {
+            RangeDecoder r(f.data + size, help_size);
+            celt_.decode(r, 1, c.channels, 0, c.end_band, redundant);
+            help_range = celt_.final_range();
+        };
+
+        end_band_ = c.end_band;
+        if (help) leave = false;
+        if (leave && silk) replace(old_size, old);
+        if (help && to_silk) decode_help();
+
+        if (c.mode == Mode::Silk) {
+            std::fill_n(out, n * channels_, 0.f);
+            if (before == Mode::Hybrid && !(help && to_silk && was_early)) {
+                static constexpr uint8_t kSilence[2] = {0xff, 0xff};
+                RangeDecoder r(kSilence, 2);
+                celt_.decode(r, 0, c.channels, 0, c.end_band, out);
+            }
+        } else {
+            if (change && !was_early) celt_.reset();
+            const int lm = level(n), start = hybrid ? kHybridStart : 0;
+            if (size > 1) celt_.decode(rd, lm, c.channels, start, c.end_band, out);
+            else celt_.conceal(lm, start, c.end_band, out);
+        }
+        if (silk)
+            for (int i = 0; i < n * channels_; i++) out[i] += speech_[size_t(i)];
+
+        const int part = kFade * channels_;
+        if (help && !to_silk) {
+            celt_.reset();
+            decode_help();
+            float* end = out + n * channels_ - part;
+            fade(end, redundant + part, end);
+        }
+        if (help && to_silk) {
+            std::copy_n(redundant, part, out);
+            fade(redundant + part, out + part, out + part);
+        }
+        if (leave && n >= 2 * kFade) {
+            std::copy_n(old, part, out);
+            fade(old + part, out + part, out + part);
+        } else if (leave) {
+            fade(old, out, out);
+        }
+        final_range_ = size > 1 ? rd.range() ^ help_range : 0;
         last_ = c.mode;
+        early_ = help && !to_silk;
+    }
+
+    // Goes on with what was heard last.
+    void replace(int n, float* out) {
+        for (int at = 0; at < n;) {
+            const int lm = std::min(level(n - at), celt::kMaxLm), part = std::min(celt::kShortSize << lm, n - at);
+            float* o = out + at * channels_;
+            const bool silk = last_ == Mode::Silk || last_ == Mode::Hybrid;
+            if (last_ == Mode::None || last_ == Mode::Silk || part < celt::kShortSize) std::fill_n(o, part * channels_, 0.f);
+            else celt_.conceal(lm, silk ? kHybridStart : 0, end_band_, o);
+            if (silk) {
+                const int ms = part > 480 ? 20 : 10;
+                speech_.resize(size_t(ms * 48 * channels_));
+                silk_.conceal(ms, speech_.data());
+                for (int i = 0; i < part * channels_; i++) o[i] += speech_[size_t(i)];
+            }
+            at += part;
+        }
+        early_ = false;
+    }
+
+    static constexpr int kHybridStart = 17;
+    // Largest lm with kShortSize << lm samples
+    static int level(int samples) { return std::max(0, ilog(uint32_t(samples / celt::kShortSize)) - 1); }
+
+    void fade(const float* from, const float* to, float* out) const {
+        for (int i = 0; i < kFade; i++) {
+            const float w = celt_.window()[i] * celt_.window()[i];
+            for (int c = 0; c < channels_; c++) {
+                const int k = i * channels_ + c;
+                out[k] = w * to[k] + (1 - w) * from[k];
+            }
+        }
     }
 
     int channels_;
     celt::CeltDecoder celt_;
+    silk::SilkDecoder silk_;
     std::vector<Slice> frames_;
+    std::vector<float> speech_;
     Mode last_ = Mode::None;
+    bool early_ = false; // the last frame had the start of CELT with it
     int frame_ = 960, end_band_ = celt::kBands;
     uint32_t final_range_ = 0;
 };

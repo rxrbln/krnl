@@ -89,7 +89,7 @@ public:
 
         float* const x[2] = {shape_[0], shape_[1]};
         uint8_t masks[2][kBands] = {};
-        bands_.decode(rd, {start, end, lm, transient, spread, tf, (bits << 3) - reserve}, a, coded, x, masks, seed_);
+        bands_.decode(rd, {start, end, lm, transient, spread, tf, (bits << 3) - reserve, channels_ == 1}, a, coded, x, masks, seed_);
         const bool fill = reserve && rd.raw(1);
 
         // What is left refines the energy.
