@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "media/audio_opus_packet.h"
 #include "media/image.h"
 #include "media/types.h"
 
@@ -79,6 +80,7 @@ public:
         out.dts_us = e.dts_us;
         out.duration_us = e.duration_us;
         out.keyframe = e.keyframe;
+        out.trim_us = e.trim_us;
         if (!e.inline_data.empty()) {
             out.data = e.inline_data;
         } else {
@@ -114,6 +116,7 @@ protected:
         int64_t  dts_us = kNoPts;
         int64_t  duration_us = 0;
         bool     keyframe = false;
+        int64_t  trim_us = 0;
         std::vector<uint8_t> inline_data; // used when packet spans non-contiguous pages (e.g. Ogg)
     };
 
@@ -506,6 +509,28 @@ public:
             }
         };
 
+        // Empty edits delay a track, the first other one says where in the media it begins. Of more edits only the first counts.
+        auto parse_elst = [&](size_t b, size_t e, TrackData& td) {
+            if (b + 8 > e) return;
+            const bool wide = data[b] == 1;
+            const size_t step = wide ? 20 : 12;
+            bool found = false;
+            size_t p = b + 8;
+            for (uint32_t n = abi::rd_be32(data + b + 4); n && step <= e - p; --n, p += step) {
+                const uint64_t length = wide ? abi::rd_be64(data + p) : abi::rd_be32(data + p);
+                const int64_t at = wide ? int64_t(abi::rd_be64(data + p + 8)) : int32_t(abi::rd_be32(data + p + 4));
+                if (found) { td.edit_length = 0; break; }
+                if (at < 0) td.edit_delay += length;
+                else td.edit_start = at, td.edit_length = length, found = true;
+            }
+        };
+        // Time of the media to that of the presentation
+        auto to_us = [&](const TrackData& td, int64_t t) -> int64_t {
+            constexpr int64_t kLimit = INT64_MAX / 2000000; // damaged files
+            return (std::clamp(t, -kLimit, kLimit) - std::min(td.edit_start, kLimit)) * 1000000LL / td.timescale +
+                   (movie_timescale ? static_cast<int64_t>(td.edit_delay * 1000000ULL / movie_timescale) : 0);
+        };
+
         auto parse_trak = [&](size_t b, size_t e) {
             TrackData td;
             td.info.index = static_cast<uint32_t>(tracks.size());
@@ -518,6 +543,9 @@ public:
                     td.info.track_id = (ver == 1 && cb + 32 <= ce)
                         ? abi::rd_be32(data + cb + 20)
                         : abi::rd_be32(data + cb + 12);
+                } else if (t == fourcc("edts")) {
+                    uint32_t et = 0; size_t eb = 0, ee = 0;
+                    if (read_box(cb, ce, et, eb, ee) && et == fourcc("elst")) parse_elst(eb, ee, td);
                 } else if (t == fourcc("mdia")) {
                     size_t mp = cb;
                     while (mp + 8 <= ce) {
@@ -622,8 +650,8 @@ public:
                                         en.stream_index = trk->info.index;
                                         en.offset = static_cast<size_t>(cur_off);
                                         en.size = ssz;
-                                        en.dts_us = static_cast<int64_t>(dts * 1000000ULL / trk->timescale);
-                                        en.pts_us = static_cast<int64_t>((static_cast<int64_t>(dts) + cto) * 1000000LL / trk->timescale);
+                                        en.dts_us = to_us(*trk, static_cast<int64_t>(dts));
+                                        en.pts_us = to_us(*trk, static_cast<int64_t>(dts) + cto);
                                         en.duration_us = static_cast<int64_t>(sdur * 1000000ULL / trk->timescale);
                                         en.keyframe = (trk->info.type == MediaType::Audio) || ((sflg & 0x00010000u) == 0);
                                         index_.push_back(std::move(en));
@@ -689,6 +717,14 @@ public:
             duration_us_ = static_cast<int64_t>(movie_duration * 1000000ULL / movie_timescale);
         }
 
+        // What a packet decodes to. Those of AAC all have the same length.
+        auto coded_length = [](const TrackData& td, uint32_t duration, uint32_t first, const uint8_t* packet, size_t n) -> uint64_t {
+            if (td.info.codec == CodecId::Aac) return std::max(first, duration);
+            if (td.info.codec == CodecId::Opus)
+                return static_cast<uint64_t>(opus::packet_samples(packet, n)) * td.timescale / 48000u;
+            return duration;
+        };
+
         // Expand classic moov sample tables (stsc/stco/stsz/stts/ctts/stss) into unified index
         for (size_t ti = 0; ti < tracks.size(); ++ti) {
             auto& td = tracks[ti];
@@ -709,6 +745,11 @@ public:
                     cur_dts += run.second;
                 }
             }
+
+            // Where the sound ends: with the edit, or with the last packet, which decodes to more than its duration
+            uint64_t audio_end = cur_dts;
+            if (td.edit_length && movie_timescale)
+                audio_end = std::min(audio_end, static_cast<uint64_t>(td.edit_start) + td.edit_length * td.timescale / movie_timescale);
 
             // Build composition time offsets from ctts
             std::vector<int32_t> cto(td.sample_count, 0);
@@ -743,9 +784,15 @@ public:
                         en.stream_index = static_cast<uint32_t>(ti);
                         en.offset = static_cast<size_t>(off);
                         en.size = ssz;
-                        en.dts_us = static_cast<int64_t>(dts[sample_idx] * 1000000ULL / td.timescale);
-                        en.pts_us = static_cast<int64_t>((static_cast<int64_t>(dts[sample_idx]) + cto[sample_idx]) * 1000000LL / td.timescale);
+                        en.dts_us = to_us(td, static_cast<int64_t>(dts[sample_idx]));
+                        en.pts_us = to_us(td, static_cast<int64_t>(dts[sample_idx]) + cto[sample_idx]);
                         en.duration_us = static_cast<int64_t>(dur[sample_idx] * 1000000ULL / td.timescale);
+                        if (td.info.type == MediaType::Audio) {
+                            const uint64_t length = coded_length(td, dur[sample_idx], dur[0], data + off, ssz);
+                            const uint64_t coded_end = dts[sample_idx] + length;
+                            if (coded_end > audio_end)
+                                en.trim_us = static_cast<int64_t>(std::min(length, coded_end - audio_end) * 1000000ULL / td.timescale);
+                        }
                         en.keyframe = kf;
                         index_.push_back(std::move(en));
                     }
@@ -770,6 +817,8 @@ private:
         uint32_t timescale = 1000;
         uint64_t duration = 0;
         uint64_t frag_dts = 0;
+        uint64_t edit_delay = 0, edit_length = 0; // in the time scale of the movie, length 0: to the end
+        int64_t  edit_start = 0;                  // in that of the track
         uint32_t fixed_sample_size = 0;
         uint32_t sample_count = 0;
         bool has_stss = false;
@@ -851,6 +900,7 @@ public:
         uint64_t ts_scale_ns = 1000000ULL; // default 1ms per tick
         double seg_duration_ticks = 0.0;
         std::unordered_map<uint64_t, uint32_t> track_to_stream;
+        std::vector<int64_t> delay_ns; // CodecDelay of each stream
 
         auto parse_block = [&](size_t b, size_t e, uint64_t cluster_ts, bool simple_block) {
             size_t p = b;
@@ -863,7 +913,7 @@ public:
             auto it = track_to_stream.find(track_num);
             if (it == track_to_stream.end()) return;
             uint32_t sidx = it->second;
-            int64_t pts_ns = (static_cast<int64_t>(cluster_ts) + rel_ts) * static_cast<int64_t>(ts_scale_ns);
+            int64_t pts_ns = (static_cast<int64_t>(cluster_ts) + rel_ts) * static_cast<int64_t>(ts_scale_ns) - delay_ns[sidx];
             int64_t pts_us = pts_ns / 1000LL;
             bool kf = simple_block ? ((flags & 0x80u) != 0) : (streams_[sidx].type == MediaType::Audio);
 
@@ -926,6 +976,9 @@ public:
                     en.size = sz;
                     en.pts_us = en.dts_us = pts_us;
                     en.keyframe = kf && (i == 0);
+                    if (streams_[sidx].codec == CodecId::Opus)
+                        en.duration_us = opus::packet_samples(data + p, sz) * 1000000LL / 48000;
+                    pts_us += en.duration_us;
                     index_.push_back(std::move(en));
                     p += sz;
                 }
@@ -936,6 +989,7 @@ public:
             StreamInfo st;
             st.index = static_cast<uint32_t>(streams_.size());
             uint64_t track_num = 0;
+            int64_t delay = 0;
             std::string cid;
             size_t p = b;
             while (p < e) {
@@ -952,6 +1006,8 @@ public:
                     cid.assign(reinterpret_cast<const char*>(data + p), ce - p);
                 } else if (id == 0x63A2) {
                     st.extradata.assign(data + p, data + ce);
+                } else if (id == 0x56AA) {
+                    delay = static_cast<int64_t>(read_uint(p, ce - p));
                 } else if (id == 0xE0) { // Video
                     size_t vp = p;
                     while (vp < ce) {
@@ -998,6 +1054,7 @@ public:
             if (track_num > 0 && st.type != MediaType::Unknown) {
                 st.track_id = static_cast<uint32_t>(track_num);
                 track_to_stream[track_num] = st.index;
+                delay_ns.push_back(delay);
                 streams_.push_back(std::move(st));
             }
         };
@@ -1038,18 +1095,26 @@ public:
                         while (cp < send) {
                             uint32_t cid = 0; uint64_t clen = 0; bool cunk = false;
                             if (!read_id(cp, send, cid) || !read_vint(cp, send, clen, &cunk)) break;
+                            if (!cunk && clen > send - cp) break; // the rest of it has not arrived yet
                             size_t cend = cunk ? send : std::min(send, cp + static_cast<size_t>(clen));
                             if (cid == 0xE7) cluster_ts = read_uint(cp, cend - cp);
                             else if (cid == 0xA3) parse_block(cp, cend, cluster_ts, true);
                             else if (cid == 0xA0) { // BlockGroup
+                                const size_t before = index_.size();
+                                int64_t discard_ns = 0;
                                 size_t bp = cp;
                                 while (bp < cend) {
                                     uint32_t bid = 0; uint64_t blen = 0;
                                     if (!read_id(bp, cend, bid) || !read_vint(bp, cend, blen)) break;
                                     size_t bend = std::min(cend, bp + static_cast<size_t>(blen));
                                     if (bid == 0xA1) parse_block(bp, bend, cluster_ts, false);
+                                    else if (bid == 0x75A2 && bend > bp) { // DiscardPadding, signed
+                                        const unsigned unused = 64u - 8u * static_cast<unsigned>(std::min<size_t>(8, bend - bp));
+                                        discard_ns = static_cast<int64_t>(read_uint(bp, bend - bp) << unused) >> unused;
+                                    }
                                     bp = bend;
                                 }
+                                if (index_.size() > before) index_.back().trim_us = discard_ns / 1000;
                             }
                             cp = cend;
                         }
@@ -1083,6 +1148,8 @@ public:
             uint32_t stream_index = 0;
             uint32_t packet_count = 0;
             std::vector<uint8_t> cur_pkt;
+            size_t page_begin = 0;  // entries from here on belong to the page
+            int64_t granule = -1;   // of the page before
         };
         std::unordered_map<uint32_t, LogicalStream> serial_map;
 
@@ -1112,6 +1179,7 @@ public:
             if ((hdr_type & 0x01u) == 0) ls.cur_pkt.clear(); // fresh packet
 
             size_t sp = body;
+            ls.page_begin = index_.size();
             for (uint8_t i = 0; i < nsegs; ++i) {
                 uint8_t slen = data[p + 27 + i];
                 ls.cur_pkt.insert(ls.cur_pkt.end(), data + sp, data + sp + slen);
@@ -1163,7 +1231,7 @@ public:
                             Entry en;
                             en.stream_index = ls.stream_index;
                             en.keyframe = (st.type == MediaType::Audio);
-                            if (granule != ~uint64_t{0} && st.sample_rate > 0) {
+                            if (st.codec != CodecId::Opus && granule != ~uint64_t{0} && st.sample_rate > 0) {
                                 en.pts_us = static_cast<int64_t>(granule * 1000000ULL / st.sample_rate);
                                 en.dts_us = en.pts_us;
                                 duration_us_ = std::max(duration_us_, en.pts_us);
@@ -1176,10 +1244,35 @@ public:
                     ls.cur_pkt.clear();
                 }
             }
+            if (streams_[ls.stream_index].codec == CodecId::Opus && granule != ~uint64_t{0} && index_.size() > ls.page_begin) {
+                const int64_t end = static_cast<int64_t>(std::min(granule, uint64_t{1} << 42));
+                time_opus_page(streams_[ls.stream_index], ls.page_begin, end, ls.granule, hdr_type & 0x04u);
+                ls.granule = end;
+            }
             p = body + body_len;
         }
         for (auto& st : streams_) st.duration_us = duration_us_;
         return !streams_.empty();
+    }
+
+private:
+    // RFC 7845, section 4: the granule position counts the samples up to the end of the page with those to skip at the start.
+    // Only on the last page it may be less than the packets have.
+    void time_opus_page(const StreamInfo& st, size_t from, int64_t granule, int64_t before, bool last) {
+        int64_t sum = 0;
+        for (size_t i = from; i < index_.size(); ++i)
+            sum += opus::packet_samples(index_[i].inline_data.data(), index_[i].inline_data.size());
+        int64_t at = last && (before >= 0 || granule < sum) ? std::max<int64_t>(before, 0) : granule - sum;
+        const int64_t skip = abi::rd_le16(st.extradata.data() + 10);
+        for (size_t i = from; i < index_.size(); ++i) {
+            Entry& en = index_[i];
+            const int64_t n = opus::packet_samples(en.inline_data.data(), en.inline_data.size());
+            en.pts_us = en.dts_us = (at - skip) * 1000000 / 48000;
+            en.duration_us = n * 1000000 / 48000;
+            at += n;
+            if (last && at > granule) en.trim_us = std::min(n, at - granule) * 1000000 / 48000;
+            duration_us_ = std::max(duration_us_, en.pts_us + en.duration_us - en.trim_us);
+        }
     }
 };
 

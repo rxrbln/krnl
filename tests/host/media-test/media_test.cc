@@ -382,7 +382,7 @@ void test_mp4_webm_ogg_ivf_annexb_demuxers() {
     auto d_ogg = media::open_demuxer(ogg.data(), ogg.size());
     CHECK(d_ogg != nullptr && d_ogg->container() == media::ContainerId::Ogg);
     CHECK(d_ogg->streams().size() == 1 && d_ogg->streams()[0].codec == media::CodecId::Opus && d_ogg->streams()[0].channels == 2);
-    CHECK(d_ogg->read_packet(pk) && pk.pts_us == 20000 && pk.data.size() == 3 && pk.data[0] == 0xFC);
+    CHECK(d_ogg->read_packet(pk) && pk.pts_us == 0 && pk.data.size() == 3 && pk.data[0] == 0xFC);
 
     // 4. Synthetic IVF (AV1) demux
     std::vector<uint8_t> ivf;

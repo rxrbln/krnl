@@ -152,6 +152,7 @@ struct Packet {
     int64_t              dts_us = kNoPts;
     int64_t              duration_us = 0;
     bool                 keyframe = false;
+    int64_t              trim_us = 0; // decoded sound not to be heard at the end, negative: at the start
     std::vector<uint8_t> data;
 };
 
@@ -181,6 +182,16 @@ struct AudioFrame {
     bool valid() const {
         return sample_rate > 0 && channels > 0 && frames > 0 &&
                samples.size() == static_cast<size_t>(frames) * channels;
+    }
+
+    // Drops this time at the start and the end.
+    void cut(int64_t front_us, int64_t back_us) {
+        const auto count = [&](int64_t us) { return uint32_t(std::clamp<int64_t>((us * sample_rate + 500000) / 1000000, 0, frames)); };
+        const uint32_t front = count(front_us), back = std::min(count(back_us), frames - front);
+        samples.resize(size_t(frames - back) * channels);
+        samples.erase(samples.begin(), samples.begin() + std::ptrdiff_t(size_t(front) * channels));
+        frames -= front + back;
+        if (pts_us != kNoPts && front) pts_us += front_us;
     }
 
     void to_s16le(std::vector<int16_t>& out) const {

@@ -75,7 +75,7 @@ public:
         skip_ -= from;
         out.sample_rate = 48000;
         out.channels = channels_;
-        out.pts_us = pkt.pts_us;
+        out.pts_us = pkt.pts_us == kNoPts ? kNoPts : pkt.pts_us + int64_t(from) * 1000000 / 48000;
         out.frames = uint32_t(frames - from);
         out.samples.assign(size_t(out.frames) * channels_, 0.f);
         for (size_t c = 0; c < channels_; c++) {

@@ -106,6 +106,10 @@ public:
                 ++audio_read_.packets;
                 if (pkt.pts_us != kNoPts) audio_read_.pts_us = pkt.pts_us;
                 if (audio_dec_->decode(pkt, *out_audio)) {
+                    // What lies before 0 is the delay of the encoder.
+                    const int64_t pts = out_audio->pts_us, early = pts != kNoPts && pts < 0 ? -pts : 0;
+                    if (early || pkt.trim_us) out_audio->cut(std::max(early, -pkt.trim_us), pkt.trim_us);
+                    if (!out_audio->frames) continue;
                     if (got_audio) *got_audio = true;
                     return true;
                 }

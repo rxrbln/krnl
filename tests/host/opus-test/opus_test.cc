@@ -1,8 +1,9 @@
-// Tests of the Opus decoder without libopus: streams of opus_gen.cc, packets that are not valid, damaged ones
+// Tests of the Opus decoder without libopus: streams of opus_gen.cc, what containers say of start and end, packets that
+// are not valid, damaged ones
 // Copyright (C) 2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "media/audio.h"
+#include "media/media.h"
 #include "opus_streams.h"
 
 #include <cstdio>
@@ -175,6 +176,145 @@ void test_invalid() {
     refuse(std::vector<uint8_t>(1277, 0xfc), "a frame of more than 1275 bytes");
 }
 
+using Bytes = std::vector<uint8_t>;
+
+void put(Bytes& to, uint64_t v, int bytes) {
+    while (bytes--) to.push_back(uint8_t(v >> 8 * bytes));
+}
+Bytes join(const std::vector<Bytes>& parts) {
+    Bytes all;
+    for (const Bytes& b : parts) all.insert(all.end(), b.begin(), b.end());
+    return all;
+}
+Bytes number(uint64_t v, int bytes) {
+    Bytes b;
+    put(b, v, bytes);
+    return b;
+}
+Bytes text(const char* s) { return Bytes(s, s + std::strlen(s)); }
+
+// 6.5 ms of delay at the start, 500 samples too many at the end
+constexpr int kDelay = 312, kPadding = 500;
+
+Bytes webm(const char* codec, const Bytes& extra, const std::vector<Bytes>& packets, bool laced = false) {
+    const auto element = [](uint32_t id, const Bytes& body) {
+        Bytes b = number(id, id >> 24 ? 4 : id >> 8 ? 2 : 1);
+        put(b, 1ull << 28 | body.size(), 4);
+        return join({b, body});
+    };
+    const Bytes audio = element(0xe1, join({element(0xb5, number(0x473b8000, 4)), element(0x9f, {2})}));
+    const Bytes track = element(0xae, join({element(0xd7, {1}), element(0x83, {2}), element(0x86, text(codec)),
+                                            element(0x56aa, number(6500000, 4)), element(0x63a2, extra), audio}));
+    std::vector<Bytes> blocks = {element(0xe7, {0})};
+    for (size_t i = 0; i < packets.size(); i += laced ? 2 : 1) {
+        Bytes b = {0x81, 0, uint8_t(20 * i), 0};
+        if (laced) { // sizes of Xiph: the one of the last is what is left
+            b[3] = 2, b.push_back(1);
+            for (size_t n = packets[i].size();; n -= 255) {
+                b.push_back(uint8_t(std::min<size_t>(n, 255)));
+                if (n < 255) break;
+            }
+            b.insert(b.end(), packets[i].begin(), packets[i].end());
+        }
+        const bool last = i + (laced ? 2 : 1) >= packets.size();
+        b = element(0xa1, join({b, packets[i + laced]}));
+        blocks.push_back(element(0xa0, last ? join({b, element(0x75a2, number(kPadding * 1000000000ull / 48000, 4))}) : b));
+    }
+    return join({element(0x1a45dfa3, {}), element(0x18538067, join({element(0x1654ae6b, track), element(0x1f43b675, join(blocks))}))});
+}
+
+Bytes ogg(const Bytes& head, const std::vector<Bytes>& packets) {
+    const auto page = [](int flags, int64_t granule, const std::vector<Bytes>& in) {
+        Bytes lacing;
+        for (const Bytes& p : in) {
+            lacing.insert(lacing.end(), p.size() / 255, 255);
+            lacing.push_back(uint8_t(p.size() % 255));
+        }
+        Bytes b = join({text("OggS"), {0, uint8_t(flags)}});
+        for (int i = 0; i < 8; i++) b.push_back(uint8_t(granule >> 8 * i));
+        b.insert(b.end(), 12, 1); // serial, sequence, checksum
+        b.push_back(uint8_t(lacing.size()));
+        return join({b, lacing, join(in)});
+    };
+    Bytes file = join({page(2, 0, {head}), page(0, 0, {text("OpusTags")})});
+    const size_t half = packets.size() / 2;
+    const auto at = packets.begin();
+    return join({file, page(0, int64_t(half) * 960, {at, at + long(half)}),
+                 page(4, int64_t(packets.size()) * 960 - kPadding, {at + long(half), packets.end()})});
+}
+
+Bytes mp4(const std::vector<Bytes>& packets) {
+    const auto box = [](const char* type, const Bytes& body) { return join({number(body.size() + 8, 4), text(type), body}); };
+    const auto words = [](const std::vector<uint32_t>& v) {
+        Bytes b;
+        for (const uint32_t w : v) put(b, w, 4);
+        return b;
+    };
+    const uint32_t n = uint32_t(packets.size());
+    const Bytes mdat = box("mdat", join(packets)), ftyp = box("ftyp", text("isom"));
+    std::vector<uint32_t> sizes = {0, 0, n};
+    for (const Bytes& p : packets) sizes.push_back(uint32_t(p.size()));
+    const Bytes dops = box("dOps", {0, 2, kDelay >> 8, kDelay & 255, 0, 0, 0xbb, 0x80, 0, 0, 0});
+    const Bytes entry = box("Opus", join({words({0, 1, 0, 0, 2 << 16 | 16, 0, 48000u << 16}), dops}));
+    const Bytes stbl = join({box("stsd", join({words({0, 1}), entry})), box("stts", words({0, 1, n, 960})),
+                             box("stsc", words({0, 1, 1, n, 1})), box("stsz", words(sizes)),
+                             box("stco", words({0, 1, uint32_t(ftyp.size() + 8)}))});
+    const Bytes mdia = join({box("mdhd", words({0, 0, 0, 48000, n * 960, 0})), box("hdlr", join({words({0, 0}), text("soun")})),
+                             box("minf", box("stbl", stbl))});
+    const Bytes edit = box("edts", box("elst", words({0, 1, n * 960 - kDelay - kPadding, kDelay, 1 << 16})));
+    const Bytes trak = box("trak", join({box("tkhd", words({0, 0, 0, 1, 0, 0})), edit, box("mdia", mdia)}));
+    return join({ftyp, mdat, box("moov", join({box("mvhd", words({0, 0, 0, 48000, n * 960, 0})), trak}))});
+}
+
+// Start and end as the file says, and the same if it is opened again when there is more of it
+void test_containers() {
+    const auto coded = parse(kOpusStreams[0].packets);
+    std::vector<Bytes> packets;
+    for (const Coded& c : coded) packets.push_back(c.data);
+    media::OpusAudioDecoder d;
+    d.open(info(head(2)));
+    auto all = decode(d, coded);
+    all.erase(all.end() - 2 * kPadding, all.end());
+    all.erase(all.begin(), all.begin() + 2 * kDelay);
+
+    const auto compare = [&](const char* name, const Bytes& file) {
+        media::MediaPipeline whole;
+        media::AudioFrame f;
+        check(whole.open(file.data(), file.size()) && whole.decode_all_audio(f) && f.samples == all, name, "start and end");
+        check(f.pts_us == 0, name, "time of the first sample");
+
+        std::vector<float> grown;
+        media::MediaPipeline a, b;
+        bool got = false, in_time = true;
+        const auto run = [&](media::MediaPipeline& p) {
+            while (p.step(&f, &got, nullptr, nullptr)) {
+                in_time &= std::abs(f.pts_us - int64_t(grown.size() / 2) * 1000000 / 48000) <= 1000;
+                grown.insert(grown.end(), f.samples.begin(), f.samples.end());
+            }
+        };
+        if (a.open(file.data(), file.size() * 2 / 3)) run(a); // the index of the MP4 is at its end
+        b.open(file.data(), file.size());
+        b.continue_audio(a);
+        run(b);
+        check(grown == all, name, "opened again with more data");
+        check(in_time, name, "time of the packets");
+    };
+    compare("webm", webm("A_OPUS", head(2, kDelay), packets));
+    compare("webm, two packets in a block", webm("A_OPUS", head(2, kDelay), packets, true));
+    compare("ogg", ogg(head(2, kDelay), packets));
+    compare("mp4", mp4(packets));
+
+    // The same for a codec that does not know of it
+    std::vector<float> pcm(2 * 960 * 2);
+    for (size_t i = 0; i < pcm.size(); i++) pcm[i] = float(i) / 4096;
+    const auto* raw = reinterpret_cast<const uint8_t*>(pcm.data());
+    const Bytes file = webm("A_PCM/FLOAT/IEEE", {}, {Bytes(raw, raw + 960 * 8), Bytes(raw + 960 * 8, raw + 2 * 960 * 8)});
+    media::MediaPipeline p;
+    media::AudioFrame f;
+    check(p.open(file.data(), file.size()) && p.decode_all_audio(f) &&
+              f.samples == std::vector<float>(pcm.begin() + 2 * kDelay, pcm.end() - 2 * kPadding), "pcm in webm", "start and end");
+}
+
 // Whatever comes: no access outside, no undefined arithmetic, finite samples
 void test_damaged() {
     uint32_t seed = 7;
@@ -205,6 +345,7 @@ void test_damaged() {
 int main() {
     test_streams();
     test_header();
+    test_containers();
     test_invalid();
     test_damaged();
     std::printf("Opus decoder tests: %d passed, %d failed\n", g_passed, g_failed);
