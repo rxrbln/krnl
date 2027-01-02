@@ -1,5 +1,5 @@
 // Apple HFS/HFS+ filesystem server
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/fs_space.h"
@@ -34,6 +34,9 @@ struct HfsExtent {
 struct HfsState {
     int32_t   blk_fd = -1;
     uint32_t  blk_shm_id = 0;
+    uint32_t  max_sectors = 0;
+    uint64_t  window_lba = 0;
+    uint32_t  window_sectors = 0;
     uint8_t*  blk_shm = nullptr;
     usr::BlkLink link;
     bool      mounted = false;
@@ -51,19 +54,34 @@ usr::BlockLruCache g_nodes; // of the catalog
 
 bool blk_read_sectors(abi::IoRing&, uint32_t lba, uint32_t count, uint8_t* out) {
     if (g_hfs.blk_fd < 0 || !g_hfs.blk_shm) return false;
+    uint32_t limit = g_hfs.max_sectors;
     uint32_t done = 0;
     while (done < count) {
-        uint32_t chunk = count - done;
-        if (chunk > 8u) chunk = 8u; // 4096 bytes per SHM read
+        const uint64_t at = static_cast<uint64_t>(lba) + done;
+        const uint32_t left = count - done;
+        // The read-only volume can serve overlapping reads from the last transfer.
+        if (at >= g_hfs.window_lba && at - g_hfs.window_lba < g_hfs.window_sectors) {
+            const uint32_t offset = static_cast<uint32_t>(at - g_hfs.window_lba);
+            const uint32_t available = g_hfs.window_sectors - offset;
+            const uint32_t n = left < available ? left : available;
+            __builtin_memcpy(out + done * 512u, g_hfs.blk_shm + offset * 512u, n * 512u);
+            done += n;
+            continue;
+        }
+        const uint32_t chunk = left < limit ? left : limit;
         abi::Sqe sqe = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(g_hfs.blk_fd),
                                      0, chunk * 512u, 0, 120);
         sqe.flags = abi::kSqeFlagShm;
-        sqe.offset = 0; // shm_offset
         sqe.aux[0] = g_hfs.blk_shm_id;
-        sqe.aux[1] = (static_cast<uint64_t>(lba) + done) << 9; // byte offset
-        if (g_hfs.link.io(sqe, nullptr) != static_cast<int32_t>(chunk * 512u)) return false;
-        for (uint32_t i = 0; i < chunk * 512u; ++i) out[done * 512u + i] = g_hfs.blk_shm[i];
-        done += chunk;
+        sqe.aux[1] = at << 9;
+        g_hfs.window_sectors = 0;
+        if (g_hfs.link.io(sqe, nullptr) != static_cast<int32_t>(chunk * 512u)) {
+            if (chunk <= 8) return false;
+            limit = 8; // Retry with the original 4 KiB requests.
+            continue;
+        }
+        g_hfs.window_lba = at;
+        g_hfs.window_sectors = chunk;
     }
     return true;
 }
@@ -365,12 +383,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
     usr::init_heap(&ring);
 
-    const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 10));
-    if (sid > 0) {
-        if (const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(sid), 4096u)) {
-            g_hfs.blk_shm_id = static_cast<uint32_t>(sid);
+    // Transfer an extent in client-sized windows, down to one page on small machines.
+    for (uint32_t bytes = usr::kClientShmWindow; bytes >= 4096; bytes /= 2) {
+        const int32_t sid = usr::shm_create(ring, bytes);
+        if (sid <= 0) continue;
+        if (const uintptr_t va = usr::shm_map(ring, sid, bytes)) {
+            g_hfs.blk_shm_id = sid;
             g_hfs.blk_shm = reinterpret_cast<uint8_t*>(va);
+            g_hfs.max_sectors = bytes / 512;
+            break;
         }
+        usr::shm_unmap(ring, sid);
     }
 
     // Serves nothing but the volume that mount names.
