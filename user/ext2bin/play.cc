@@ -1,4 +1,4 @@
-// play: system-wide audio player (via libaudiocodec), tone generator, card control & sequencer
+// play: system-wide audio player (via libmedia), tone generator, card control & sequencer
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -11,7 +11,7 @@
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
-#include "snd/audio_codec.h"
+#include "media/codec.h"
 
 namespace {
 
@@ -115,14 +115,14 @@ int play_tone(uint32_t card, uint32_t freq, uint32_t ms) {
 
 int play_file(uint32_t card, const char* path, uint32_t force_rate, const char* sf2_path,
               uint64_t* out_frames, bool quiet) {
-    const KrnlAudioCodecOps* ops = krnl_load_audio_codec_ops();
+    const KrnlMediaOps* ops = krnl_load_media_ops();
     if (!ops) {
-        fprintf(stderr, "play: libaudiocodec unavailable\n");
+        fprintf(stderr, "play: libmedia unavailable\n");
         return 1;
     }
 
     KrnlAudioInfo info{};
-    void* stream = ops->open_file(path, sf2_path, &info);
+    void* stream = ops->open_audio_file(path, sf2_path, &info);
     if (!stream) {
         fprintf(stderr, "play: cannot open or decode %s\n", path);
         return 1;
@@ -150,7 +150,7 @@ int play_file(uint32_t card, const char* path, uint32_t force_rate, const char* 
         err = pcm.open(ring, ppath, {out_rate, static_cast<uint16_t>(out_ch), 16});
     }
     if (err < 0) {
-        ops->close(stream);
+        ops->audio_close(stream);
         fprintf(stderr, "play: cannot open %s (%d)\n", ppath, err);
         return 1;
     }
@@ -159,7 +159,7 @@ int play_file(uint32_t card, const char* path, uint32_t force_rate, const char* 
     int16_t* buf = static_cast<int16_t*>(malloc(kChunkFrames * out_ch * sizeof(int16_t)));
     if (!buf) {
         pcm.close(ring);
-        ops->close(stream);
+        ops->audio_close(stream);
         fprintf(stderr, "play: out of memory\n");
         return 1;
     }
@@ -167,7 +167,7 @@ int play_file(uint32_t card, const char* path, uint32_t force_rate, const char* 
     uint64_t played = 0;
     bool ok = true;
     for (;;) {
-        const size_t got = ops->read_s16le(stream, buf, kChunkFrames, out_rate, out_ch);
+        const size_t got = ops->audio_read_s16le(stream, buf, kChunkFrames, out_rate, out_ch);
         if (got == 0) break;
         if (!pcm_push_s16(ring, pcm, buf, got, out_ch)) {
             fprintf(stderr, "play: audio write failed on %s\n", ppath);
@@ -180,7 +180,7 @@ int play_file(uint32_t card, const char* path, uint32_t force_rate, const char* 
     free(buf);
     pcm_drain(ring, pcm);
     pcm.close(ring);
-    ops->close(stream);
+    ops->audio_close(stream);
 
     if (out_frames) *out_frames = played;
     if (ok && !quiet) {
@@ -243,12 +243,12 @@ int cmd_seq(const char* freq_s, const char* ms_s) {
 }
 
 int cmd_codecs() {
-    const KrnlAudioCodecOps* ops = krnl_load_audio_codec_ops();
+    const KrnlMediaOps* ops = krnl_load_media_ops();
     if (!ops) {
-        fprintf(stderr, "play: libaudiocodec unavailable\n");
+        fprintf(stderr, "play: libmedia unavailable\n");
         return 1;
     }
-    char buf[1024];
+    char buf[1536];
     ops->list_codecs(buf, sizeof(buf));
     printf("%s\n", buf);
     return 0;
@@ -311,9 +311,9 @@ int run_selftest() {
             wav_ok = true;
     }
 
-    // 4. Verify in-memory AU codec multiplexing via libaudiocodec
+    // 4. Verify in-memory AU codec multiplexing via libmedia
     bool mux_ok = false;
-    if (const KrnlAudioCodecOps* ops = krnl_load_audio_codec_ops()) {
+    if (const KrnlMediaOps* ops = krnl_load_media_ops()) {
         uint8_t au[24 + 32];
         memcpy(au, ".snd", 4);
         abi::wr_be32(au + 4, 24u);
@@ -323,10 +323,10 @@ int run_selftest() {
         abi::wr_be32(au + 20, 1u);
         for (int i = 0; i < 16; ++i) abi::wr_be16(au + 24 + i * 2, static_cast<uint16_t>(1000 * (i & 1 ? 1 : -1)));
         KrnlAudioInfo ainfo{};
-        if (void* s = ops->open_mem(au, sizeof(au), "au", nullptr, &ainfo)) {
+        if (void* s = ops->open_audio_mem(au, sizeof(au), "au", nullptr, &ainfo)) {
             int16_t tmp[32];
-            const size_t got = ops->read_s16le(s, tmp, 32, 48000, 1);
-            ops->close(s);
+            const size_t got = ops->audio_read_s16le(s, tmp, 32, 48000, 1);
+            ops->audio_close(s);
             if (got == 16 && strcmp(ainfo.container, "au") == 0) mux_ok = true;
         }
     }

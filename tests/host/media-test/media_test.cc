@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "media/media.h"
-#include "media/audio_mux.h"
+#include "media/codec_mux.h"
 #include "common/pcm_convert.h"
-#include "snd/audio_codec.h"
+#include "media/codec.h"
 
 #include <cmath>
 #include <cstdio>
@@ -1264,6 +1264,149 @@ void test_audio_codec_mux() {
         char pbuf[1024]{};
         ops->list_codecs(pbuf, sizeof(pbuf));
         CHECK(std::strstr(pbuf, "mockfmt(mck)") != nullptr);
+    }
+
+    // 7. Unified KrnlMediaOps: full A/V fMP4 (H.264 + AAC-LC) auto-multiplexing + seek
+    const KrnlMediaOps* mops = krnl_media_ops();
+    CHECK(mops != nullptr && mops->abi_version == kKrnlMediaAbiVersion);
+    {
+        media::SyntheticVideoCapture vcap;
+        media::VideoCaptureConfig vcfg;
+        vcfg.width = 64; vcfg.height = 48; vcfg.fps = 30;
+        CHECK(vcap.open(vcfg));
+        media::VideoFrame vf;
+        CHECK(vcap.capture_frame(vf));
+
+        media::H264VideoEncoder h264_enc;
+        media::VideoEncoderConfig vecfg;
+        vecfg.width = 64; vecfg.height = 48; vecfg.fps = 30; vecfg.qp = 24;
+        CHECK(h264_enc.open(vecfg));
+        media::Packet vpkt;
+        CHECK(h264_enc.encode_rgba(vf.rgba.data(), vf.width * 4u, 0, vpkt, true, media::H264Format::Avcc));
+
+        media::AacAudioEncoder aac_enc;
+        media::AudioEncoderConfig aecfg;
+        aecfg.sample_rate = 48000; aecfg.channels = 2; aecfg.bitrate_kbps = 128;
+        CHECK(aac_enc.open(aecfg));
+        std::vector<float> apcm(1024 * 2, 0.25f);
+        media::Packet apkt;
+        CHECK(aac_enc.encode(apcm.data(), 1024, 0, apkt, false));
+
+        media::Mp4Muxer mp4;
+        uint32_t vtid = mp4.add_video_track(media::CodecId::H264, 64, 48, 30, h264_enc.extradata());
+        uint32_t atid = mp4.add_audio_track(media::CodecId::Aac, 48000, 2, aac_enc.extradata());
+        auto fmp4 = mp4.build_init_segment();
+        CHECK(mp4.add_sample(vtid, vpkt.data.data(), vpkt.data.size(), 0, 0, 33333, true));
+        CHECK(mp4.add_sample(atid, apkt.data.data(), apkt.data.size(), 0, 0, 21333, true));
+        auto frag = mp4.flush_fragment();
+        fmp4.insert(fmp4.end(), frag.begin(), frag.end());
+
+        KrnlMediaInfo minfo{};
+        void* sess = mops->open_media_mem(fmp4.data(), fmp4.size(), kKrnlMediaAllowHwVideo, &minfo);
+        CHECK(sess != nullptr);
+        if (sess) {
+            CHECK(std::strcmp(minfo.container, "mp4") == 0);
+            CHECK(minfo.has_audio == 1 && minfo.has_video == 1);
+            CHECK(std::strcmp(minfo.video.codec, "h264") == 0 && minfo.video.width == 64 && minfo.video.height == 48);
+            CHECK(std::strcmp(minfo.audio.codec, "aac") == 0 && minfo.audio.sample_rate == 48000);
+            bool got_v = false, got_a = false;
+            for (int step = 0; step < 16; ++step) {
+                KrnlAudioFrameView af{};
+                KrnlVideoFrameView vfv{};
+                const uint32_t kind = mops->media_step(sess, &af, &vfv);
+                if (kind == kKrnlMediaStepEof) break;
+                if (kind == kKrnlMediaStepVideo) {
+                    CHECK(vfv.rgba != nullptr && vfv.width == 64 && vfv.height == 48 && vfv.stride == 64 * 4);
+                    got_v = true;
+                } else if (kind == kKrnlMediaStepAudio) {
+                    CHECK(af.samples != nullptr && af.frames == 1024 && af.channels == 2);
+                    got_a = true;
+                }
+            }
+            CHECK(got_v && got_a);
+            CHECK(mops->media_seek_us(sess, 0));
+            mops->media_close(sess);
+        }
+    }
+
+    // 8. Unified KrnlMediaOps: auto-probing image decode (built-in QOI + custom image plugin)
+    {
+        media::ImageFrame src;
+        src.width = 4; src.height = 4; src.format = media::PixelFormat::Rgba8;
+        src.pixels.resize(4 * 4 * 4);
+        for (size_t i = 0; i < 16; ++i) {
+            src.pixels[i * 4 + 0] = 0x11;
+            src.pixels[i * 4 + 1] = 0x88;
+            src.pixels[i * 4 + 2] = 0xEE;
+            src.pixels[i * 4 + 3] = 0xFF;
+        }
+        std::vector<uint8_t> qoi;
+        CHECK(media::encode_qoi(src.pixels.data(), src.width, src.height, qoi));
+        KrnlImageInfo iinfo{};
+        CHECK(mops->probe_image(qoi.data(), qoi.size(), &iinfo));
+        CHECK(std::strcmp(iinfo.codec, "qoi") == 0 && iinfo.width == 4 && iinfo.height == 4);
+        KrnlDecodedImage dimg{};
+        CHECK(mops->decode_image(qoi.data(), qoi.size(), &dimg));
+        CHECK(dimg.rgba != nullptr && dimg.width == 4 && dimg.height == 4);
+        CHECK(dimg.rgba[0] == 0x11 && dimg.rgba[1] == 0x88 && dimg.rgba[2] == 0xEE && dimg.rgba[3] == 0xFF);
+        mops->free_image(&dimg);
+
+        // Register custom image plugin & custom video plugin
+        static const KrnlImageDecoderPlugin kMockImgPlugin{
+            .abi_version = kKrnlMediaAbiVersion,
+            .name = "mockimg",
+            .formats = "mki",
+            .probe = [](const uint8_t* d, size_t n, KrnlImageInfo* out) -> bool {
+                if (n < 4 || std::memcmp(d, "MKI1", 4) != 0) return false;
+                if (out) { std::strcpy(out->codec, "mockimg"); out->width = 2; out->height = 2; out->has_alpha = 1; }
+                return true;
+            },
+            .decode = [](const uint8_t*, size_t, uint8_t** out_rgba, uint32_t* w, uint32_t* h, void (**free_fn)(void*)) -> bool {
+                auto* p = static_cast<uint8_t*>(std::malloc(2 * 2 * 4));
+                std::memset(p, 0xAB, 2 * 2 * 4);
+                *out_rgba = p; *w = 2; *h = 2; *free_fn = std::free;
+                return true;
+            },
+        };
+        CHECK(mops->register_image_plugin(&kMockImgPlugin));
+        const uint8_t mki[4] = {'M','K','I','1'};
+        KrnlDecodedImage mimg{};
+        CHECK(mops->decode_image(mki, sizeof(mki), &mimg));
+        CHECK(mimg.rgba != nullptr && mimg.width == 2 && mimg.height == 2 && mimg.rgba[0] == 0xAB);
+        mops->free_image(&mimg);
+
+        static const KrnlVideoDecoderPlugin kMockVidPlugin{
+            .abi_version = kKrnlMediaAbiVersion,
+            .name = "mockvid",
+            .codecs = "theora",
+            .supports = [](const char* c) -> bool { return c && std::strcmp(c, "theora") == 0; },
+            .open = [](const char*, uint32_t, uint32_t, const uint8_t*, size_t, uint32_t* hw) -> void* {
+                if (hw) *hw = 1;
+                return new std::vector<uint8_t>(4 * 4 * 4, 0x77);
+            },
+            .decode = [](void* h, const uint8_t*, size_t, int64_t pts, uint8_t** rgba, uint32_t* w, uint32_t* ht, int64_t* opts) -> bool {
+                auto* buf = static_cast<std::vector<uint8_t>*>(h);
+                *rgba = buf->data(); *w = 4; *ht = 4; *opts = pts;
+                return true;
+            },
+            .reset = nullptr,
+            .close = [](void* h) { delete static_cast<std::vector<uint8_t>*>(h); },
+        };
+        CHECK(mops->register_video_plugin(&kMockVidPlugin));
+        media::StreamInfo tst{};
+        tst.type = media::MediaType::Video; tst.codec = media::CodecId::Theora;
+        bool is_hw = false;
+        auto tdec = media::MediaCodecMux::instance().create_video_decoder_auto(tst, true, &is_hw);
+        CHECK(tdec != nullptr && is_hw);
+        if (tdec) {
+            media::Packet tp{}; tp.data = {1, 2, 3}; tp.pts_us = 12345;
+            media::VideoFrame tvf{};
+            CHECK(tdec->decode(tp, tvf) && tvf.valid() && tvf.width == 4 && tvf.height == 4 && tvf.rgba[0] == 0x77 && tvf.pts_us == 12345);
+        }
+        char lbuf[1536]{};
+        mops->list_codecs(lbuf, sizeof(lbuf));
+        CHECK(std::strstr(lbuf, "video:mockvid(theora)") != nullptr);
+        CHECK(std::strstr(lbuf, "image:mockimg(mki)") != nullptr);
     }
 }
 

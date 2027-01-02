@@ -6,6 +6,6 @@ cd "$(dirname "$0")/../../.." || exit 1
 O=objs/host/media-test; mkdir -p "$O"; rm -f "${O:?}"/*
 clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
     -fsanitize=undefined -fsanitize-trap=all -Iinclude -Iuser -Ilib -Isnd -DKRNL_HAVE_SNDSYNTH=1 \
-    tests/host/media-test/media_test.cc lib/media/audio_mux.cc \
+    tests/host/media-test/media_test.cc lib/media/codec_mux.cc \
     snd/synth/opl3.cc snd/synth/midi_synth.cc snd/synth/sf2_synth.cc snd/synth/plugin.cc \
     -o "$O"/media_test -lm -lpthread -ldl

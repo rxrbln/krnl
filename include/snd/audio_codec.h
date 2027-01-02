@@ -67,6 +67,15 @@ inline const KrnlAudioCodecOps* krnl_load_audio_codec_ops() {
     static bool probed = false;
     if (!probed) {
         probed = true;
+        if (void* h = dlopen("/lib/libmedia.so", RTLD_NOW)) {
+            using Fn = const KrnlAudioCodecOps* (*)();
+            if (Fn fn = reinterpret_cast<Fn>(dlsym(h, "krnl_audio_codec_ops"))) {
+                if (const KrnlAudioCodecOps* ops = fn(); ops && ops->abi_version == kKrnlAudioCodecAbiVersion) {
+                    cached = ops;
+                    return cached;
+                }
+            }
+        }
         if (void* h = dlopen("/lib/libaudiocodec.so", RTLD_NOW)) {
             using Fn = const KrnlAudioCodecOps* (*)();
             if (Fn fn = reinterpret_cast<Fn>(dlsym(h, "krnl_audio_codec_ops"))) {

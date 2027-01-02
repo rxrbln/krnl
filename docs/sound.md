@@ -67,15 +67,17 @@ two operators each on an emulated OPL3: the 128 instruments and the drums of Gen
 bend and its range, vibrato and the pedal. Bytes play in the distances in which they came. The instruments
 (`gm_bank.h`) have been made for it; `tests/host/snd-test/build.sh --instruments` measures their loudness and pitch.
 
-## Central Audio Codec Multiplexer (`libaudiocodec`) & `play`
+## Central Media Codec Multiplexer (`libmedia`) & `play`
 
-`libaudiocodec` (`/lib/libaudiocodec.so`, `include/snd/audio_codec.h`, `lib/media/audio_mux.h`) provides a unified system-wide audio decoding and format multiplexing interface for any program. It automatically detects and decodes:
+`libmedia` (`/lib/libmedia.so`, `include/media/codec.h`, `lib/media/codec_mux.h`) provides a unified system-wide codec multiplexing library for audio, video, and images (also exporting the `KrnlAudioCodecOps` audio subset in `include/snd/audio_codec.h`). Any application (`play`, browsers, media players) can open files/buffers or instantiate codecs automatically without wiring individual decoders:
 
-- Containers: WAV, AIFF/AIFF-C, Sun/NeXT AU, native FLAC, raw ADTS AAC, MP4/M4A/MOV/fMP4, WebM/MKV/MKA, Ogg, Standard MIDI (`.mid`), and raw OPL3 register streams (`.opl`).
-- Codecs: PCM (U8/S8/S16/S24/S32/F32/F64), µ-law, A-law, IMA-ADPCM, FLAC, AAC-LC, Opus, and synthesized MIDI (SoundFont 2 or OPL3 fallback) / OPL3 via `libsndsynth`.
-- Drop-in decoder plugins: shared libraries in `/lib/audio/*.so` exporting `krnl_audio_codec_plugin()` (`KrnlAudioDecoderPlugin`) or registered at runtime via `KrnlAudioCodecOps::register_plugin`.
+- **Containers**: WAV, AIFF/AIFF-C, Sun/NeXT AU, native FLAC, raw ADTS AAC, MP4/M4A/MOV/fMP4, WebM/MKV/MKA, Ogg, IVF, Annex-B H.264, MJPEG, Standard MIDI (`.mid`), and raw OPL3 register streams (`.opl`).
+- **Audio codecs**: PCM (U8/S8/S16/S24/S32/F32/F64), µ-law, A-law, IMA-ADPCM, FLAC, AAC-LC, Opus (RFC 6716 CELT), and synthesized MIDI (SoundFont 2 or OPL3 fallback) / OPL3 via `libsndsynth`, with seamless windowed-sinc resampling (`media::AudioResampler`).
+- **Video codecs**: Automatic GPU/DRM hardware decode probing (`H.264`, `HEVC`, `AV1`, `JPEG` via `/dev/drm` when supported by the active GPU driver) with transparent fallback to built-in software decoders (`H.264`, `VP9`, `AV1`, `VP8`, `Indeo 4`, `MJPEG`, raw RGB/YUV).
+- **Image codecs**: Auto-probing decode for PNG, JPEG, JXL, GIF, WebP, BMP, PNM, and QOI to RGBA8.
+- **Drop-in plugins**: Shared libraries in `/lib/media/*.so` (exporting `krnl_media_plugin()` for audio/video/image decoders) and `/lib/audio/*.so` (exporting `krnl_audio_codec_plugin()`), or runtime registration via `KrnlMediaOps`.
 
-`play` (`user/ext2bin/play.cc`) uses `libaudiocodec` to play any supported audio file on `/dev/snd/pcmC<N>D0p` (negotiating native sample rate/channels first and falling back to resampled output if needed), and also supports `--codecs`, `--tone [FREQ] [MS]`, `--ctl [VOL]`, `--seq [FREQ] [MS]`, and `--selftest`.
+`play` (`user/ext2bin/play.cc`) uses `libmedia` to play any supported audio file on `/dev/snd/pcmC<N>D0p` (negotiating native sample rate/channels first and falling back to resampled output if needed), and also supports `--codecs`, `--tone [FREQ] [MS]`, `--ctl [VOL]`, `--seq [FREQ] [MS]`, and `--selftest`.
 
 ## Tests
 
