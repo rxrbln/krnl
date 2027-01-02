@@ -610,7 +610,7 @@ void test_aac_and_opus_decoders() {
     for (float s : af.samples) peak = std::max(peak, std::fabs(s));
     CHECK(peak > 0.001f); // reconstructed non-zero IMDCT waveform!
 
-    // 2. Opus RFC 6716 decoder (CELT 48kHz fullband 20ms stereo + SILK frame + Ogg OpusHead)
+    // 2. Opus RFC 6716 decoder (CELT 48kHz fullband 20ms stereo + Ogg OpusHead); tests/host/opus-test has the streams
     media::StreamInfo ost;
     ost.type = media::MediaType::Audio;
     ost.codec = media::CodecId::Opus;
@@ -625,11 +625,6 @@ void test_aac_and_opus_decoders() {
     opk.data = {0xFC, 0x48, 0xA3, 0x19, 0x7E, 0x55, 0xC2, 0x31, 0x88, 0x44, 0x99, 0x22, 0x11, 0x77, 0x33, 0x66};
     media::AudioFrame oaf;
     CHECK(odec->decode(opk, oaf) && oaf.valid() && oaf.frames == 960 && oaf.sample_rate == 48000 && oaf.channels == 2);
-    // Also check SILK TOC=0x08 (config 1 = SILK NB 20ms, mono, single frame)
-    media::Packet spk;
-    spk.data = {0x08, 0xC0, 0x55, 0xAA, 0x33, 0x77, 0x11, 0x99};
-    media::AudioFrame saf;
-    CHECK(odec->decode(spk, saf) && saf.valid() && saf.frames == 960 && saf.sample_rate == 48000);
 }
 
 void test_h264_video_decoder() {

@@ -252,6 +252,8 @@ built net tests/host/net-test/build.sh && check net objs/host/net-test/net_test
 built http_framing tests/host/http-framing-test/build.sh && check http_framing objs/host/http-framing-test/http_framing_test
 # Shared media library: image/audio/video codecs, container demuxers, and pipeline
 built media_test tests/host/media-test/build.sh && check media_test objs/host/media-test/media_test
+# Opus: streams against the range coder and samples of libopus, damaged packets
+built opus_test tests/host/opus-test/build.sh && check opus_test objs/host/opus-test/opus_test
 # AV1: random pictures against the checksum of what dav1d made of them
 built av1_test tests/host/av1-test/build.sh && check av1_test tests/host/av1-test/known.sh objs/host/av1-test
 # Boot modules packed in BOOTX64.EFI: aliases unpacked and given back once
