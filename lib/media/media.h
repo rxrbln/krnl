@@ -49,6 +49,19 @@ public:
         video_dec_.reset();
         audio_idx_ = -1;
         video_idx_ = -1;
+        audio_read_ = audio_skip_ = {};
+    }
+
+    // For a stream that grows: goes on after the last packet that `before` has decoded from less of it, with its decoder,
+    // as sound needs what was before
+    void continue_audio(MediaPipeline& before) {
+        const StreamInfo *now = audio_stream(), *was = before.audio_stream();
+        if (!now || !was || !audio_dec_) return;
+        if (before.audio_dec_ && now->codec == was->codec && now->sample_rate == was->sample_rate && now->channels == was->channels &&
+            now->extradata == was->extradata)
+            audio_dec_ = std::move(before.audio_dec_);
+        audio_read_ = audio_skip_ = before.audio_read_;
+        if (audio_skip_.pts_us != kNoPts) demuxer_->seek_us(audio_skip_.pts_us);
     }
 
     bool is_open() const { return demuxer_ != nullptr; }
@@ -73,6 +86,7 @@ public:
         if (!demuxer_) return false;
         if (audio_dec_) audio_dec_->reset();
         if (video_dec_) video_dec_->reset();
+        audio_read_ = audio_skip_ = {};
         return demuxer_->seek_us(pts_us);
     }
 
@@ -86,6 +100,11 @@ public:
         Packet pkt;
         while (demuxer_->read_packet(pkt)) {
             if (static_cast<int>(pkt.stream_index) == audio_idx_ && audio_dec_ && out_audio) {
+                if (pkt.pts_us != kNoPts ? audio_skip_.pts_us != kNoPts && pkt.pts_us <= audio_skip_.pts_us
+                                         : audio_skip_.packets && audio_skip_.packets--)
+                    continue;
+                ++audio_read_.packets;
+                if (pkt.pts_us != kNoPts) audio_read_.pts_us = pkt.pts_us;
                 if (audio_dec_->decode(pkt, *out_audio)) {
                     if (got_audio) *got_audio = true;
                     return true;
@@ -140,6 +159,11 @@ private:
     std::unique_ptr<VideoDecoder> video_dec_;
     int audio_idx_ = -1;
     int video_idx_ = -1;
+    struct AudioPlace {
+        int64_t pts_us = kNoPts;
+        size_t packets = 0;
+    };
+    AudioPlace audio_read_, audio_skip_; // the last packet that was decoded; up to where they are left out
 };
 
 } // namespace media

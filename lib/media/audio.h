@@ -529,48 +529,127 @@ private:
     uint32_t   default_bps_ = 16;
 };
 
-// ============================================================================
-// 3. Linear PCM Resampler & Channel Mixer (arbitrary rate & mono/stereo conversion)
-// ============================================================================
+// Changes the rate of a stream of sound: a windowed sinc, continued from packet to packet
 class AudioResampler {
 public:
-    static void convert(const AudioFrame& src, uint32_t dst_rate, uint32_t dst_channels,
-                        float gain, AudioFrame& dst) {
+    void start(uint32_t src_rate, uint32_t dst_rate, uint32_t channels) {
+        src_ = src_rate, dst_ = dst_rate, channels_ = channels;
+        taken_ = first_ = made_ = 0;
+        in_.clear();
+        make_table();
+    }
+    bool is_for(uint32_t src_rate, uint32_t dst_rate, uint32_t channels) const {
+        return src_ == src_rate && dst_ == dst_rate && channels_ == channels && src_ && channels_;
+    }
+
+    // `out` gets what is complete; some of the last frames wait for what follows them
+    void push(const AudioFrame& src, float gain, std::vector<float>& out) {
+        if (!src_ || !dst_ || !channels_ || !src.valid()) return;
+        const size_t at = in_.size();
+        in_.resize(at + size_t(src.frames) * channels_);
+        for (size_t i = 0; i < src.frames; ++i) map_channels(src.samples.data() + i * src.channels, src.channels, gain, &in_[at + i * channels_]);
+        taken_ += src.frames;
+        make(taken_, out);
+    }
+    // The end of the stream: silence follows
+    void finish(std::vector<float>& out) {
+        if (!src_ || !dst_ || !channels_) return;
+        in_.resize(in_.size() + half_ * channels_);
+        const uint64_t all = (taken_ * dst_ + src_ / 2) / src_;
+        make(taken_ + half_, out, all);
+        start(src_, dst_, channels_);
+    }
+
+    static void convert(const AudioFrame& src, uint32_t dst_rate, uint32_t dst_channels, float gain, AudioFrame& dst) {
         dst.sample_rate = dst_rate;
         dst.channels = dst_channels;
         dst.pts_us = src.pts_us;
         dst.samples.clear();
         dst.frames = 0;
         if (!src.valid() || dst_rate == 0 || dst_channels == 0) return;
+        AudioResampler r;
+        r.start(src.sample_rate, dst_rate, dst_channels);
+        r.push(src, gain, dst.samples);
+        r.finish(dst.samples);
+        dst.frames = static_cast<uint32_t>(dst.samples.size() / dst_channels);
+    }
 
-        const double ratio = static_cast<double>(src.sample_rate) / static_cast<double>(dst_rate);
-        const uint32_t out_frames = std::max<uint32_t>(1u, static_cast<uint32_t>(std::llround(src.frames / ratio)));
-        dst.frames = out_frames;
-        dst.samples.resize(static_cast<size_t>(out_frames) * dst_channels);
+private:
+    static constexpr size_t kHalf = 24, kPhases = 512; // zero crossings on each side; positions between two samples
+    uint32_t src_ = 0, dst_ = 0, channels_ = 0;
+    size_t half_ = 0;
+    std::vector<float> table_;
+    std::vector<float> in_;                   // from frame first_ of the input on
+    uint64_t taken_ = 0, first_ = 0, made_ = 0; // frames
 
-        auto sample_ch = [&](uint32_t frame_idx, uint32_t out_c) -> float {
-            const float* f = src.samples.data() + static_cast<size_t>(frame_idx) * src.channels;
-            if (src.channels == dst_channels) return f[out_c];
-            if (src.channels == 1) return f[0];
-            if (dst_channels == 1) {
-                float sum = 0.0f;
-                for (uint32_t c = 0; c < src.channels; ++c) sum += f[c];
-                return sum / static_cast<float>(src.channels);
+    void map_channels(const float* f, uint32_t n, float gain, float* to) const {
+        for (uint32_t c = 0; c < channels_; ++c) {
+            float v = f[c < n ? c : 0];
+            if (channels_ == 1 && n > 1) {
+                for (uint32_t k = 1; k < n; ++k) v += f[k];
+                v /= static_cast<float>(n);
             }
-            return (out_c < src.channels) ? f[out_c] : f[0];
-        };
+            to[c] = v * gain;
+        }
+    }
 
-        for (uint32_t i = 0; i < out_frames; ++i) {
-            double src_pos = static_cast<double>(i) * ratio;
-            uint32_t i0 = std::min(src.frames - 1u, static_cast<uint32_t>(src_pos));
-            uint32_t i1 = std::min(src.frames - 1u, i0 + 1u);
-            float frac = static_cast<float>(src_pos - static_cast<double>(i0));
-            for (uint32_t c = 0; c < dst_channels; ++c) {
-                float s0 = sample_ch(i0, c);
-                float s1 = sample_ch(i1, c);
-                dst.samples[static_cast<size_t>(i) * dst_channels + c] =
-                    std::clamp((s0 + (s1 - s0) * frac) * gain, -1.0f, 1.0f);
+    static double bessel0(double x) {
+        double sum = 1, term = 1;
+        for (int k = 1; term > sum * 1e-12; ++k) term *= (x / (2 * k)) * (x / (2 * k)), sum += term;
+        return sum;
+    }
+
+    void make_table() {
+        if (src_ == dst_ || !src_ || !dst_) {
+            half_ = 0;
+            return;
+        }
+        constexpr double kPi = 3.14159265358979323846, kBeta = 9.0;
+        const double scale = std::max(1.0, double(src_) / dst_), cut = 0.95 / scale;
+        half_ = static_cast<size_t>(std::ceil(kHalf * scale));
+        table_.assign((kPhases + 1) * 2 * half_, 0.0f);
+        for (size_t p = 0; p <= kPhases; ++p) {
+            float* row = &table_[p * 2 * half_];
+            double sum = 0;
+            std::vector<double> h(2 * half_);
+            for (size_t j = 0; j < 2 * half_; ++j) {
+                const double x = double(j) - double(half_ - 1) - double(p) / kPhases, w = x / double(half_);
+                const double s = x == 0 ? 1.0 : std::sin(kPi * x * cut) / (kPi * x * cut);
+                h[j] = w * w >= 1 ? 0.0 : s * bessel0(kBeta * std::sqrt(1 - w * w));
+                sum += h[j];
             }
+            for (size_t j = 0; j < 2 * half_; ++j) row[j] = static_cast<float>(h[j] / sum);
+        }
+    }
+
+    // Frames whose input is there up to frame `end`
+    void make(uint64_t end, std::vector<float>& out, uint64_t limit = ~uint64_t(0)) {
+        const size_t taps = 2 * half_;
+        for (; made_ < limit; ++made_) {
+            const uint64_t num = made_ * src_, at = num / dst_;
+            if (at + half_ >= end) break;
+            if (!half_) {
+                const float* f = &in_[size_t(at - first_) * channels_];
+                for (uint32_t c = 0; c < channels_; ++c) out.push_back(std::clamp(f[c], -1.0f, 1.0f));
+                continue;
+            }
+            const double phase = double(num % dst_) * kPhases / dst_;
+            const size_t p = static_cast<size_t>(phase);
+            const float mix = static_cast<float>(phase - double(p));
+            const float *a = &table_[p * taps], *b = a + taps;
+            const int64_t from = int64_t(at) - int64_t(half_) + 1;
+            for (uint32_t c = 0; c < channels_; ++c) {
+                float sum = 0;
+                for (size_t j = from < 0 ? size_t(-from) : 0; j < taps; ++j)
+                    sum += in_[size_t(from + int64_t(j) - int64_t(first_)) * channels_ + c] * (a[j] + (b[j] - a[j]) * mix);
+                out.push_back(std::clamp(sum, -1.0f, 1.0f));
+            }
+        }
+        const uint64_t next = made_ * src_ / dst_, keep = next > half_ ? next - half_ : 0;
+        if (keep > first_) {
+            const size_t drop = std::min<size_t>(size_t(keep - first_), in_.size() / channels_);
+            in_.erase(in_.begin(), in_.begin() + static_cast<std::ptrdiff_t>(drop * channels_));
+            first_ += drop;
         }
     }
 };
