@@ -45,7 +45,7 @@ recording.
 
 ## Establish a playback baseline
 
-These are krnl's [aplay](../user/rivr/aplay.rv) and
+These are krnl's [play](../user/ext2bin/play.cc) and
 [arecord](../user/ext2bin/arecord.cc) options. A host with Linux utilities
 of the same names uses different arguments.
 
@@ -56,13 +56,13 @@ a time and stop if the level is uncomfortable.
 ```sh
 echo vol 10 > /dev/snd/controlC0
 echo mute 0 > /dev/snd/controlC0
-aplay -c 0 --tone 800 1000
+play -c 0 --tone 800 1000
 cat /dev/snd/controlC0
 ```
 
 The one-second tone requests 48,000 stereo frames at 48 kHz, signed
 16-bit. That is 192,000 bytes of PCM. Check the count printed by
-`aplay` even if the process exits successfully. Ask which physical
+`play` even if the process exits successfully. Ask which physical
 output was audible. A second shell can sample the control file during a
 longer test. After closing, the stream may already have disappeared.
 

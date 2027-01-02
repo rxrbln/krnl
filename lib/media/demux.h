@@ -20,6 +20,11 @@ inline ContainerId detect_container(const uint8_t* data, size_t len) {
     if (!data || len < 4) return ContainerId::Unknown;
     if (len >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WAVE", 4) == 0)
         return ContainerId::Wav;
+    if (len >= 12 && std::memcmp(data, "FORM", 4) == 0 &&
+        (std::memcmp(data + 8, "AIFF", 4) == 0 || std::memcmp(data + 8, "AIFC", 4) == 0))
+        return ContainerId::Aiff;
+    if (len >= 24 && std::memcmp(data, ".snd", 4) == 0)
+        return ContainerId::Au;
     if (len >= 8 && (std::memcmp(data + 4, "ftyp", 4) == 0 ||
                      std::memcmp(data + 4, "moov", 4) == 0 ||
                      std::memcmp(data + 4, "moof", 4) == 0 ||
@@ -38,8 +43,23 @@ inline ContainerId detect_container(const uint8_t* data, size_t len) {
     if ((len >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1) ||
         (len >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1))
         return ContainerId::AnnexB;
-    if ((len >= 3 && std::memcmp(data, "ID3", 3) == 0) ||
-        (len >= 2 && data[0] == 0xFF && (data[1] & 0xE0u) == 0xE0u))
+    size_t off = 0;
+    bool has_id3 = false;
+    if (len >= 10 && std::memcmp(data, "ID3", 3) == 0 &&
+        (data[6] & 0x80u) == 0 && (data[7] & 0x80u) == 0 &&
+        (data[8] & 0x80u) == 0 && (data[9] & 0x80u) == 0) {
+        has_id3 = true;
+        off = 10u + ((static_cast<size_t>(data[6]) << 21) | (static_cast<size_t>(data[7]) << 14) |
+                     (static_cast<size_t>(data[8]) << 7) | static_cast<size_t>(data[9]));
+    }
+    if (off + 7 <= len && data[off] == 0xFF && (data[off + 1] & 0xF6u) == 0xF0u) {
+        const size_t flen = ((static_cast<size_t>(data[off + 3] & 0x03u) << 11) |
+                             (static_cast<size_t>(data[off + 4]) << 3) |
+                             static_cast<size_t>((data[off + 5] >> 5) & 0x07u));
+        const uint8_t sr_idx = (data[off + 2] >> 2) & 0x0Fu;
+        if (flen >= 7 && sr_idx < 13 && off + flen <= len) return ContainerId::Adts;
+    }
+    if (has_id3 || (len >= 2 && data[0] == 0xFF && (data[1] & 0xE0u) == 0xE0u))
         return ContainerId::Mp3;
     return ContainerId::Unknown;
 }
@@ -1580,16 +1600,284 @@ public:
     }
 };
 
+// ============================================================================
+// 9. AIFF / AIFF-C Demuxer
+// ============================================================================
+class AiffDemuxer final : public Demuxer {
+public:
+    ContainerId container() const override { return ContainerId::Aiff; }
+
+    bool open(const uint8_t* data, size_t size) override {
+        data_ = data;
+        size_ = size;
+        streams_.clear();
+        data_off_ = data_len_ = pos_ = 0;
+        duration_us_ = 0;
+        if (!data || size < 12 || std::memcmp(data, "FORM", 4) != 0) return false;
+        const bool is_aifc = std::memcmp(data + 8, "AIFC", 4) == 0;
+        if (!is_aifc && std::memcmp(data + 8, "AIFF", 4) != 0) return false;
+
+        StreamInfo st;
+        st.index = 0;
+        st.type = MediaType::Audio;
+        bool have_comm = false;
+        size_t p = 12;
+        while (p + 8 <= size) {
+            const uint32_t csz = abi::rd_be32(data + p + 4);
+            const size_t body = p + 8;
+            if (body > size) break;
+            const size_t avail = std::min(static_cast<size_t>(csz), size - body);
+
+            if (std::memcmp(data + p, "COMM", 4) == 0 && avail >= 18) {
+                st.channels = abi::rd_be16(data + body);
+                st.bits_per_sample = abi::rd_be16(data + body + 6);
+                st.sample_rate = decode_ext80(data + body + 8);
+                uint32_t comp = 0x4E4F4E45u; // 'NONE'
+                if (is_aifc && avail >= 22) comp = abi::rd_be32(data + body + 18);
+                if (comp == 0x4E4F4E45u || comp == 0x74776F73u) { // NONE / twos
+                    if (st.bits_per_sample == 8) st.codec = CodecId::PcmS8;
+                    else if (st.bits_per_sample == 16) st.codec = CodecId::PcmS16BE;
+                    else if (st.bits_per_sample == 24) st.codec = CodecId::PcmS24BE;
+                    else if (st.bits_per_sample == 32) st.codec = CodecId::PcmS32BE;
+                } else if (comp == 0x736F7774u) { // sowt (LE)
+                    if (st.bits_per_sample == 16) st.codec = CodecId::PcmS16LE;
+                    else if (st.bits_per_sample == 24) st.codec = CodecId::PcmS24LE;
+                    else if (st.bits_per_sample == 32) st.codec = CodecId::PcmS32LE;
+                } else if (comp == 0x666C3332u || comp == 0x464C3332u) { // fl32 / FL32
+                    st.codec = CodecId::PcmF32BE;
+                    st.bits_per_sample = 32;
+                } else if (comp == 0x756C6177u || comp == 0x554C4157u) { // ulaw / ULAW
+                    st.codec = CodecId::PcmMulaw;
+                    st.bits_per_sample = 8;
+                } else if (comp == 0x616C6177u || comp == 0x414C4157u) { // alaw / ALAW
+                    st.codec = CodecId::PcmAlaw;
+                    st.bits_per_sample = 8;
+                }
+                have_comm = (st.codec != CodecId::Unknown && st.channels > 0 && st.sample_rate > 0);
+            } else if (std::memcmp(data + p, "SSND", 4) == 0 && avail >= 8) {
+                const uint32_t ssnd_off = abi::rd_be32(data + body);
+                if (8u + ssnd_off <= avail) {
+                    data_off_ = body + 8u + ssnd_off;
+                    data_len_ = avail - 8u - ssnd_off;
+                }
+            }
+            p = body + avail + (avail & 1u);
+        }
+        if (!have_comm || data_len_ == 0) return false;
+        st.block_align = st.channels * std::max<uint32_t>(1u, st.bits_per_sample / 8u);
+        st.time_base = {1, static_cast<int64_t>(st.sample_rate)};
+        duration_us_ = static_cast<int64_t>((data_len_ / st.block_align) * 1000000ULL / st.sample_rate);
+        st.duration_us = duration_us_;
+        streams_.push_back(std::move(st));
+        return true;
+    }
+
+    const std::vector<StreamInfo>& streams() const override { return streams_; }
+    int64_t duration_us() const override { return duration_us_; }
+
+    bool read_packet(Packet& out) override {
+        if (streams_.empty() || pos_ >= data_len_) return false;
+        const auto& st = streams_[0];
+        const size_t frames = std::max<size_t>(256, st.sample_rate / 50u);
+        size_t chunk = std::min(frames * st.block_align, data_len_ - pos_);
+        chunk -= chunk % st.block_align;
+        if (chunk == 0) return false;
+        out.stream_index = 0;
+        out.pts_us = static_cast<int64_t>((pos_ / st.block_align) * 1000000ULL / st.sample_rate);
+        out.dts_us = out.pts_us;
+        out.duration_us = static_cast<int64_t>((chunk / st.block_align) * 1000000ULL / st.sample_rate);
+        out.keyframe = true;
+        out.data.assign(data_ + data_off_ + pos_, data_ + data_off_ + pos_ + chunk);
+        pos_ += chunk;
+        return true;
+    }
+
+    bool seek_us(int64_t pts_us) override {
+        if (streams_.empty()) return false;
+        if (pts_us <= 0) { pos_ = 0; return true; }
+        const auto& st = streams_[0];
+        const uint64_t target = static_cast<uint64_t>(pts_us) * st.sample_rate / 1000000ULL;
+        pos_ = std::min(data_len_, static_cast<size_t>(target * st.block_align));
+        return true;
+    }
+
+private:
+    static uint32_t decode_ext80(const uint8_t b[10]) {
+        const int exp = (static_cast<int>(b[0] & 0x7Fu) << 8) | b[1];
+        const uint64_t mant = abi::rd_be64(b + 2);
+        if (exp == 0 || mant == 0) return 0;
+        const int shift = 63 - (exp - 16383);
+        if (shift < 0 || shift >= 64) return 0;
+        return static_cast<uint32_t>(mant >> shift);
+    }
+
+    const uint8_t*          data_ = nullptr;
+    size_t                  size_ = 0;
+    size_t                  data_off_ = 0;
+    size_t                  data_len_ = 0;
+    size_t                  pos_ = 0;
+    int64_t                 duration_us_ = 0;
+    std::vector<StreamInfo> streams_;
+};
+
+// ============================================================================
+// 10. Sun / NeXT AU (.au / .snd) Demuxer
+// ============================================================================
+class AuDemuxer final : public Demuxer {
+public:
+    ContainerId container() const override { return ContainerId::Au; }
+
+    bool open(const uint8_t* data, size_t size) override {
+        data_ = data;
+        size_ = size;
+        streams_.clear();
+        data_off_ = data_len_ = pos_ = 0;
+        duration_us_ = 0;
+        if (!data || size < 24 || std::memcmp(data, ".snd", 4) != 0) return false;
+        const uint32_t off = abi::rd_be32(data + 4);
+        const uint32_t dsz = abi::rd_be32(data + 8);
+        const uint32_t enc = abi::rd_be32(data + 12);
+        const uint32_t sr  = abi::rd_be32(data + 16);
+        const uint32_t ch  = abi::rd_be32(data + 20);
+        if (off < 24 || off >= size || sr == 0 || ch == 0 || ch > 32) return false;
+
+        StreamInfo st;
+        st.index = 0;
+        st.type = MediaType::Audio;
+        st.sample_rate = sr;
+        st.channels = ch;
+        switch (enc) {
+        case 1:  st.codec = CodecId::PcmMulaw; st.bits_per_sample = 8; break;
+        case 2:  st.codec = CodecId::PcmS8;    st.bits_per_sample = 8; break;
+        case 3:  st.codec = CodecId::PcmS16BE; st.bits_per_sample = 16; break;
+        case 4:  st.codec = CodecId::PcmS24BE; st.bits_per_sample = 24; break;
+        case 5:  st.codec = CodecId::PcmS32BE; st.bits_per_sample = 32; break;
+        case 6:  st.codec = CodecId::PcmF32BE; st.bits_per_sample = 32; break;
+        case 27: st.codec = CodecId::PcmAlaw;  st.bits_per_sample = 8; break;
+        default: return false;
+        }
+        data_off_ = off;
+        data_len_ = (dsz == 0xFFFFFFFFu) ? (size - off) : std::min<size_t>(dsz, size - off);
+        if (data_len_ == 0) return false;
+        st.block_align = st.channels * std::max<uint32_t>(1u, st.bits_per_sample / 8u);
+        st.time_base = {1, static_cast<int64_t>(st.sample_rate)};
+        duration_us_ = static_cast<int64_t>((data_len_ / st.block_align) * 1000000ULL / st.sample_rate);
+        st.duration_us = duration_us_;
+        streams_.push_back(std::move(st));
+        return true;
+    }
+
+    const std::vector<StreamInfo>& streams() const override { return streams_; }
+    int64_t duration_us() const override { return duration_us_; }
+
+    bool read_packet(Packet& out) override {
+        if (streams_.empty() || pos_ >= data_len_) return false;
+        const auto& st = streams_[0];
+        const size_t frames = std::max<size_t>(256, st.sample_rate / 50u);
+        size_t chunk = std::min(frames * st.block_align, data_len_ - pos_);
+        chunk -= chunk % st.block_align;
+        if (chunk == 0) return false;
+        out.stream_index = 0;
+        out.pts_us = static_cast<int64_t>((pos_ / st.block_align) * 1000000ULL / st.sample_rate);
+        out.dts_us = out.pts_us;
+        out.duration_us = static_cast<int64_t>((chunk / st.block_align) * 1000000ULL / st.sample_rate);
+        out.keyframe = true;
+        out.data.assign(data_ + data_off_ + pos_, data_ + data_off_ + pos_ + chunk);
+        pos_ += chunk;
+        return true;
+    }
+
+    bool seek_us(int64_t pts_us) override {
+        if (streams_.empty()) return false;
+        if (pts_us <= 0) { pos_ = 0; return true; }
+        const auto& st = streams_[0];
+        const uint64_t target = static_cast<uint64_t>(pts_us) * st.sample_rate / 1000000ULL;
+        pos_ = std::min(data_len_, static_cast<size_t>(target * st.block_align));
+        return true;
+    }
+
+private:
+    const uint8_t*          data_ = nullptr;
+    size_t                  size_ = 0;
+    size_t                  data_off_ = 0;
+    size_t                  data_len_ = 0;
+    size_t                  pos_ = 0;
+    int64_t                 duration_us_ = 0;
+    std::vector<StreamInfo> streams_;
+};
+
+// ============================================================================
+// 11. Raw ADTS AAC (.aac) Demuxer
+// ============================================================================
+class AdtsDemuxer final : public IndexedDemuxer {
+public:
+    ContainerId container() const override { return ContainerId::Adts; }
+
+    bool open(const uint8_t* data, size_t size) override {
+        static constexpr uint32_t kRates[13] = {
+            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350
+        };
+        reset_index(data, size);
+        if (!data || size < 7) return false;
+        size_t p = 0;
+        if (size >= 10 && std::memcmp(data, "ID3", 3) == 0 &&
+            (data[6] & 0x80u) == 0 && (data[7] & 0x80u) == 0 &&
+            (data[8] & 0x80u) == 0 && (data[9] & 0x80u) == 0) {
+            p = 10u + ((static_cast<size_t>(data[6]) << 21) | (static_cast<size_t>(data[7]) << 14) |
+                       (static_cast<size_t>(data[8]) << 7) | static_cast<size_t>(data[9]));
+        }
+        StreamInfo st;
+        st.index = 0;
+        st.type = MediaType::Audio;
+        st.codec = CodecId::Aac;
+        int64_t sample_pos = 0;
+        while (p + 7 <= size) {
+            if (data[p] != 0xFF || (data[p + 1] & 0xF6u) != 0xF0u) break;
+            const uint8_t sr_idx = (data[p + 2] >> 2) & 0x0Fu;
+            const uint8_t ch_cfg = static_cast<uint8_t>(((data[p + 2] & 1u) << 2) | ((data[p + 3] >> 6) & 3u));
+            const size_t flen = ((static_cast<size_t>(data[p + 3] & 0x03u) << 11) |
+                                 (static_cast<size_t>(data[p + 4]) << 3) |
+                                 static_cast<size_t>((data[p + 5] >> 5) & 0x07u));
+            if (sr_idx >= 13 || flen < 7 || p + flen > size) break;
+            if (st.sample_rate == 0) {
+                st.sample_rate = kRates[sr_idx];
+                st.channels = ch_cfg ? ch_cfg : 2u;
+                st.time_base = {1, static_cast<int64_t>(st.sample_rate)};
+            }
+            const int64_t dur = (1024LL * 1000000LL) / st.sample_rate;
+            Entry en;
+            en.stream_index = 0;
+            en.offset = p;
+            en.size = flen;
+            en.pts_us = (sample_pos * 1000000LL) / st.sample_rate;
+            en.dts_us = en.pts_us;
+            en.duration_us = dur;
+            en.keyframe = true;
+            index_.push_back(std::move(en));
+            sample_pos += 1024;
+            p += flen;
+        }
+        if (index_.empty() || st.sample_rate == 0) return false;
+        duration_us_ = (sample_pos * 1000000LL) / st.sample_rate;
+        st.duration_us = duration_us_;
+        streams_.push_back(std::move(st));
+        return true;
+    }
+};
+
 // Generic factory: auto-detects container and opens the matching demuxer.
 inline std::unique_ptr<Demuxer> open_demuxer(const uint8_t* data, size_t size) {
     std::unique_ptr<Demuxer> d;
     switch (detect_container(data, size)) {
     case ContainerId::Wav:    d = std::make_unique<WavDemuxer>(); break;
+    case ContainerId::Aiff:   d = std::make_unique<AiffDemuxer>(); break;
+    case ContainerId::Au:     d = std::make_unique<AuDemuxer>(); break;
     case ContainerId::Mp4:    d = std::make_unique<Mp4Demuxer>(); break;
     case ContainerId::Webm:   d = std::make_unique<WebmDemuxer>(); break;
     case ContainerId::Ogg:    d = std::make_unique<OggDemuxer>(); break;
     case ContainerId::Ivf:    d = std::make_unique<IvfDemuxer>(); break;
     case ContainerId::Flac:   d = std::make_unique<FlacDemuxer>(); break;
+    case ContainerId::Adts:   d = std::make_unique<AdtsDemuxer>(); break;
     case ContainerId::Mjpeg:  d = std::make_unique<MjpegDemuxer>(); break;
     case ContainerId::AnnexB: d = std::make_unique<AnnexBDemuxer>(); break;
     default: return nullptr;
