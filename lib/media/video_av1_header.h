@@ -1,5 +1,5 @@
 // AV1 sequence and frame headers (AV1 Bitstream & Decoding Process Specification, sections 5.5, 5.9 and 7.20)
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace media::av1_detail {
@@ -50,7 +51,8 @@ struct SequenceHeader {
     bool frame_ids = false;
     uint8_t delta_frame_id_length = 0, frame_id_length = 0;
     bool sb128 = false, filter_intra = false, intra_edge_filter = false;
-    bool order_hint = false;
+    bool interintra_compound = false, masked_compound = false, warped_motion = false, dual_filter = false;
+    bool order_hint = false, jnt_comp = false, ref_frame_mvs = false;
     uint8_t order_hint_bits = 0;
     uint8_t force_screen_content = 2, force_integer_mv = 2; // 2 is chosen per frame
     bool superres = false, cdef = false, restoration = false, film_grain = false;
@@ -60,6 +62,12 @@ struct SequenceHeader {
     ColorInfo color;
 
     int planes() const { return mono ? 1 : 3; }
+
+    int relative_dist(int a, int b) const {
+        if (!order_hint) return 0;
+        const int half = 1 << (order_hint_bits - 1);
+        return ((a - b) & (half - 1)) - ((a - b) & half);
+    }
 
     bool parse(BitReader& br) {
         *this = SequenceHeader{};
@@ -88,9 +96,15 @@ struct SequenceHeader {
         filter_intra = br.read(1);
         intra_edge_filter = br.read(1);
         if (!reduced_still) {
-            br.read(4); // interintra, masked compound, warped motion, dual filter: for inter frames only
+            interintra_compound = br.read(1);
+            masked_compound = br.read(1);
+            warped_motion = br.read(1);
+            dual_filter = br.read(1);
             order_hint = br.read(1);
-            if (order_hint) br.read(2); // jnt_comp, ref_frame_mvs
+            if (order_hint) {
+                jnt_comp = br.read(1);
+                ref_frame_mvs = br.read(1);
+            }
             force_screen_content = br.read(1) ? 2 : static_cast<uint8_t>(br.read(1));
             if (force_screen_content > 0) force_integer_mv = br.read(1) ? 2 : static_cast<uint8_t>(br.read(1));
             if (order_hint) order_hint_bits = static_cast<uint8_t>(br.read(3) + 1);
@@ -172,14 +186,49 @@ private:
     }
 };
 
-// Header of key frames and intra-only frames. All of them start from the default CDFs and parameters.
+// The uncompressed header and restoration syntax use the same subexponential
+// code, with raw bits for global motion and range-coded bits for restoration.
+template<class More, class Literal, class Uniform>
+inline int read_subexp_with_ref(int low, int high, int k, int ref, More more, Literal literal, Uniform uniform) {
+    const int count = high - low;
+    int pos = 0, value = 0;
+    for (int i = 0;; ++i) {
+        const int bits = i ? k + i - 1 : k;
+        if (count <= pos + 3 * (1 << bits)) {
+            value = pos + uniform(count - pos);
+            break;
+        }
+        if (!more()) {
+            value = pos + literal(bits);
+            break;
+        }
+        pos += 1 << bits;
+    }
+    const int r = ref - low;
+    if (2 * r <= count) return low + vp9_detail::inv_recenter_nonneg(value, r);
+    return high - 1 - vp9_detail::inv_recenter_nonneg(value, count - 1 - r);
+}
+
 struct FrameHeader {
     bool show_existing = false;
     uint8_t existing_idx = 0;
     FrameType type = KEY_FRAME;
     bool show = true, showable = false, error_resilient = true;
     bool disable_cdf_update = false, screen_content = false, intrabc = false, reduced_tx_set = false;
-    uint8_t refresh_flags = 0xff;
+    uint8_t refresh_flags = 0xff, invalid_slots = 0;
+    uint16_t frame_id = 0;
+    uint8_t order_hint = 0, primary_ref_frame = 7; // PRIMARY_REF_NONE
+    uint8_t ref_frame_idx[7] = {}; // LAST through ALTREF to reference slot
+    uint8_t ref_order_hint[8] = {}; // indexed by reference name (1..7)
+    bool allow_high_precision_mv = false, force_integer_mv = false, use_ref_frame_mvs = false;
+    uint8_t interpolation_filter = 0;
+    bool is_motion_mode_switchable = false, reference_select = false, skip_mode_present = false;
+    uint8_t skip_mode_frame[2] = {};
+    bool allow_warped_motion = false;
+    uint8_t gm_type[8] = {}; // identity, translation, rotation and zoom, affine
+    int32_t gm_params[8][6] = {};
+    bool disable_frame_end_update_cdf = false;
+    uint16_t context_update_tile_id = 0;
     uint32_t width = 0, height = 0, upscaled_width = 0; // width is the one of the coded frame
     uint8_t superres_denom = 8;
     int mi_cols = 0, mi_rows = 0;
@@ -193,6 +242,7 @@ struct FrameHeader {
     uint8_t qm_level[3] = {15, 15, 15};
 
     bool seg_enabled = false, seg_id_pre_skip = false;
+    bool seg_update_map = false, seg_temporal_update = false;
     uint8_t last_active_segment = 0;
     bool seg_feature[8][SEG_FEATURES] = {};
     int16_t seg_data[8][SEG_FEATURES] = {};
@@ -223,14 +273,18 @@ struct FrameHeader {
         return seg_active(segment, SEG_ALT_Q) ? std::clamp(base + seg_data[segment][SEG_ALT_Q], 0, 255) : base;
     }
 
-    // Returns false for damaged headers, and after the frame type for frames that need inter prediction
-    bool parse(BitReader& br, const SequenceHeader& seq, int temporal_id, int spatial_id) {
+    bool parse(BitReader& br, const SequenceHeader& seq, int temporal_id, int spatial_id,
+               const FrameHeader* const* refs = nullptr) {
         if (!seq.reduced_still) {
             show_existing = br.read(1);
             if (show_existing) {
                 existing_idx = static_cast<uint8_t>(br.read(3));
                 if (seq.decoder_model_info && !seq.equal_picture_interval) br.read(seq.presentation_time_length);
-                if (seq.frame_ids) br.read(seq.frame_id_length);
+                if (!refs || !refs[existing_idx]) return false;
+                const FrameHeader& saved = *refs[existing_idx];
+                if (seq.frame_ids && br.read(seq.frame_id_length) != saved.frame_id) return false;
+                type = saved.type;
+                refresh_flags = type == KEY_FRAME ? 0xff : 0;
                 return !br.overrun();
             }
             type = static_cast<FrameType>(br.read(2));
@@ -239,30 +293,51 @@ struct FrameHeader {
             showable = show ? type != KEY_FRAME : br.read(1) != 0;
             error_resilient = type == SWITCH_FRAME || (type == KEY_FRAME && show) || br.read(1);
         }
-        if (!intra()) return false;
         disable_cdf_update = br.read(1);
         screen_content = seq.force_screen_content == 2 ? br.read(1) != 0 : seq.force_screen_content != 0;
-        if (screen_content && seq.force_integer_mv == 2) br.read(1); // always 1 in intra frames
-        if (seq.frame_ids) br.read(seq.frame_id_length);
-        const bool size_override = !seq.reduced_still && br.read(1);
-        br.read(seq.order_hint_bits);
+        if (screen_content) force_integer_mv = seq.force_integer_mv == 2 ? br.read(1) != 0 : seq.force_integer_mv != 0;
+        if (intra()) force_integer_mv = true;
+        if (seq.frame_ids) {
+            frame_id = static_cast<uint16_t>(br.read(seq.frame_id_length));
+            const int mask = (1 << seq.frame_id_length) - 1;
+            for (int i = 0; refs && i < 8; ++i) {
+                if (refs[i] && ((frame_id - refs[i]->frame_id) & mask) > (1 << seq.delta_frame_id_length))
+                    invalid_slots |= 1u << i;
+            }
+        }
+        const bool size_override = type == SWITCH_FRAME || (!seq.reduced_still && br.read(1));
+        order_hint = static_cast<uint8_t>(br.read(seq.order_hint_bits));
+        if (!intra() && !error_resilient) primary_ref_frame = static_cast<uint8_t>(br.read(3));
         if (seq.decoder_model_info && br.read(1)) {
             for (const auto& op : seq.operating_points) {
                 const bool used = op.idc == 0 || (((op.idc >> temporal_id) & 1) && ((op.idc >> (spatial_id + 8)) & 1));
                 if (op.decoder_model && used) br.read(seq.buffer_removal_time_length);
             }
         }
-        if (!(type == KEY_FRAME && show)) refresh_flags = static_cast<uint8_t>(br.read(8));
+        if (!(type == KEY_FRAME && show) && type != SWITCH_FRAME) refresh_flags = static_cast<uint8_t>(br.read(8));
         if (type == INTRA_ONLY_FRAME && refresh_flags == 0xff) return false;
-        if (refresh_flags != 0xff && error_resilient && seq.order_hint)
-            for (int i = 0; i < 8; ++i) br.read(seq.order_hint_bits);
+        if ((!intra() || refresh_flags != 0xff) && error_resilient && seq.order_hint) {
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t hint = br.read(seq.order_hint_bits);
+                if (refs && refs[i] && refs[i]->order_hint != hint) invalid_slots |= 1u << i;
+            }
+        }
 
-        if (!parse_size(br, seq, size_override)) return false;
-        if (screen_content && upscaled_width == width) intrabc = br.read(1);
-        if (!seq.reduced_still && !disable_cdf_update) br.read(1); // disable_frame_end_update_cdf
+        if (!intra() && (!refs || !parse_refs(br, seq, refs))) return false;
+        const FrameHeader* primary = primary_ref_frame == 7 ? nullptr : refs[ref_frame_idx[primary_ref_frame]];
+        if (!parse_size(br, seq, size_override, refs)) return false;
+        if (intra()) {
+            if (screen_content && upscaled_width == width) intrabc = br.read(1);
+        } else {
+            allow_high_precision_mv = !force_integer_mv && br.read(1);
+            interpolation_filter = br.read(1) ? 4 : static_cast<uint8_t>(br.read(2));
+            is_motion_mode_switchable = br.read(1);
+            use_ref_frame_mvs = !error_resilient && seq.ref_frame_mvs && br.read(1);
+        }
+        disable_frame_end_update_cdf = seq.reduced_still || disable_cdf_update || br.read(1);
         if (!parse_tiles(br, seq)) return false;
         parse_quantization(br, seq);
-        parse_segmentation(br);
+        parse_segmentation(br, primary);
         parse_deltas(br);
         coded_lossless = true;
         for (int s = 0; s < 8; ++s) {
@@ -272,18 +347,137 @@ struct FrameHeader {
         }
         if (coded_lossless && delta_q) return false;
         all_lossless = coded_lossless && width == upscaled_width;
-        parse_loop_filter(br, seq);
+        parse_loop_filter(br, seq, primary);
         parse_cdef(br, seq);
         parse_restoration(br, seq);
         if (!coded_lossless) tx_mode = br.read(1) ? TX_MODE_SELECT : TX_MODE_LARGEST;
+        reference_select = !intra() && br.read(1);
+        if (reference_select && seq.order_hint) parse_skip_mode(br, seq);
+        allow_warped_motion = !intra() && !error_resilient && seq.warped_motion && br.read(1);
         reduced_tx_set = br.read(1);
-        return parse_film_grain(br, seq) && !br.overrun();
+        parse_global_motion(br, primary);
+        return parse_film_grain(br, seq, refs) && !br.overrun();
     }
 
 private:
-    bool parse_size(BitReader& br, const SequenceHeader& seq, bool size_override) {
-        upscaled_width = size_override ? br.read(seq.width_bits) + 1 : seq.max_width;
-        height = size_override ? br.read(seq.height_bits) + 1 : seq.max_height;
+    // Section 7.8. Unwrap slot order about the current picture. For equal
+    // hints a latest search takes the last slot, an earliest search the first.
+    bool short_refs(BitReader& br, const SequenceHeader& seq, const FrameHeader* const* refs) {
+        int dist[8], earliest = 0;
+        bool used[8] = {};
+        for (int i = 0; i < 8; ++i) {
+            dist[i] = seq.relative_dist(refs[i] ? refs[i]->order_hint : 0, order_hint);
+            if (dist[i] < dist[earliest]) earliest = i;
+        }
+        int slot[7] = {-1, -1, -1, -1, -1, -1, -1};
+        slot[0] = static_cast<int>(br.read(3)); // LAST
+        slot[3] = static_cast<int>(br.read(3)); // GOLDEN
+        if (dist[slot[0]] >= 0 || dist[slot[3]] >= 0) return false;
+        used[slot[0]] = used[slot[3]] = true;
+        const auto take = [&](bool backward, bool latest) {
+            int best = -1;
+            for (int i = 0; i < 8; ++i) {
+                if (used[i] || (dist[i] >= 0) != backward) continue;
+                if (best < 0 || (latest ? dist[i] >= dist[best] : dist[i] < dist[best])) best = i;
+            }
+            if (best >= 0) used[best] = true;
+            return best;
+        };
+        slot[6] = take(true, true); // ALTREF
+        slot[4] = take(true, false); // BWDREF
+        slot[5] = take(true, false); // ALTREF2
+        for (int i = 0; i < 7; ++i) {
+            if (slot[i] < 0) slot[i] = take(false, true);
+            ref_frame_idx[i] = static_cast<uint8_t>(slot[i] < 0 ? earliest : slot[i]);
+        }
+        return true;
+    }
+
+    bool parse_refs(BitReader& br, const SequenceHeader& seq, const FrameHeader* const* refs) {
+        const bool abbreviated = seq.order_hint && br.read(1);
+        if (abbreviated && !short_refs(br, seq, refs)) return false;
+        for (int i = 0; i < 7; ++i) {
+            if (!abbreviated) ref_frame_idx[i] = static_cast<uint8_t>(br.read(3));
+            const int slot = ref_frame_idx[i];
+            if (!refs[slot] || (invalid_slots & (1 << slot))) return false;
+            if (seq.frame_ids) {
+                const uint32_t delta = br.read(seq.delta_frame_id_length) + 1;
+                if (((frame_id - delta) & ((1u << seq.frame_id_length) - 1)) != refs[slot]->frame_id) return false;
+            }
+            ref_order_hint[i + 1] = refs[slot]->order_hint;
+        }
+        return !br.overrun();
+    }
+
+    void parse_skip_mode(BitReader& br, const SequenceHeader& seq) {
+        // Choose the closest earlier picture and the closest later one.
+        // If no later picture is available, use two distinct earlier hints.
+        const auto nearest = [&](int hint, int sign) {
+            int best = 0;
+            for (int i = 1; i <= 7; ++i) {
+                if (seq.relative_dist(ref_order_hint[i], hint) * sign <= 0) continue;
+                if (!best || seq.relative_dist(ref_order_hint[i], ref_order_hint[best]) * sign < 0) best = i;
+            }
+            return best;
+        };
+        const int first = nearest(order_hint, -1);
+        if (!first) return;
+        int second = nearest(order_hint, 1);
+        if (!second) second = nearest(ref_order_hint[first], -1);
+        if (!second) return;
+        skip_mode_frame[0] = static_cast<uint8_t>(std::min(first, second));
+        skip_mode_frame[1] = static_cast<uint8_t>(std::max(first, second));
+        skip_mode_present = br.read(1);
+    }
+
+    void parse_global_motion(BitReader& br, const FrameHeader* primary) {
+        constexpr int one = 1 << 16;
+        for (int ref = 1; ref <= 7; ++ref) {
+            int32_t* params = gm_params[ref];
+            params[2] = params[5] = one;
+            if (intra() || !br.read(1)) continue;
+            const int type = br.read(1) ? 2 : br.read(1) ? 1 : 3;
+            gm_type[ref] = static_cast<uint8_t>(type);
+            // Parameters are kept in 16-bit fixed point but coded with
+            // different precision for translation and affine components.
+            const auto param = [&](int i) {
+                const int limit = type == 1 ? 1 << (8 + allow_high_precision_mv) : 1 << 12;
+                const int prec = i >= 2 ? 15 : type == 1 ? 2 + allow_high_precision_mv : 6;
+                const int shift = 16 - prec, diag = (i == 2 || i == 5) ? one : 0;
+                const int previous = primary ? primary->gm_params[ref][i] : diag;
+                const int delta = read_subexp_with_ref(-limit, limit + 1, 3, (previous - diag) >> shift,
+                    [&] { return br.read(1); }, [&](int bits) { return static_cast<int>(br.read(bits)); },
+                    [&](int n) { return static_cast<int>(br.read_ns(n)); });
+                return diag + delta * (1 << shift);
+            };
+            if (type >= 2) {
+                params[2] = param(2);
+                params[3] = param(3);
+                params[4] = type == 3 ? param(4) : -params[3];
+                params[5] = type == 3 ? param(5) : params[2];
+            }
+            params[0] = param(0);
+            params[1] = param(1);
+        }
+    }
+
+    bool parse_size(BitReader& br, const SequenceHeader& seq, bool size_override, const FrameHeader* const* refs) {
+        const FrameHeader* inherited = nullptr;
+        if (!intra() && size_override && !error_resilient) {
+            for (uint8_t idx : ref_frame_idx) {
+                if (br.read(1)) {
+                    inherited = refs[idx];
+                    break;
+                }
+            }
+        }
+        if (inherited) {
+            upscaled_width = inherited->upscaled_width;
+            height = inherited->height;
+        } else {
+            upscaled_width = size_override ? br.read(seq.width_bits) + 1 : seq.max_width;
+            height = size_override ? br.read(seq.height_bits) + 1 : seq.max_height;
+        }
         // SVT-AV1 writes frames that are larger than the sequence allows, other decoders take them
         if (static_cast<uint64_t>(upscaled_width) * height > kMaxPictureSamples) return false;
         if (seq.superres && br.read(1)) superres_denom = static_cast<uint8_t>(br.read(3) + 9);
@@ -291,7 +485,7 @@ private:
         if (superres_denom != 8 && width >= upscaled_width) return false;
         mi_cols = static_cast<int>(2 * ((width + 7) >> 3));
         mi_rows = static_cast<int>(2 * ((height + 7) >> 3));
-        if (br.read(1)) br.read(32); // render_size
+        if (!inherited && br.read(1)) br.read(32); // render_size
         return !br.overrun();
     }
 
@@ -337,7 +531,8 @@ private:
         tile_cols_log2 = static_cast<uint8_t>(cols_log2);
         tile_rows_log2 = static_cast<uint8_t>(rows_log2);
         if (cols_log2 > 0 || rows_log2 > 0) {
-            br.read(static_cast<unsigned>(cols_log2 + rows_log2)); // context_update_tile_id
+            context_update_tile_id = static_cast<uint16_t>(br.read(static_cast<unsigned>(cols_log2 + rows_log2)));
+            if (context_update_tile_id >= tile_cols() * tile_rows()) return false;
             tile_size_bytes = static_cast<uint8_t>(br.read(2) + 1);
         }
         return !br.overrun();
@@ -362,12 +557,20 @@ private:
         }
     }
 
-    void parse_segmentation(BitReader& br) {
+    void parse_segmentation(BitReader& br, const FrameHeader* primary) {
         static constexpr uint8_t kBits[SEG_FEATURES] = {8, 6, 6, 6, 6, 3, 0, 0};
         static constexpr int kMax[SEG_FEATURES] = {255, 63, 63, 63, 63, 7, 0, 0};
         seg_enabled = br.read(1);
         if (!seg_enabled) return;
-        // Without a primary reference frame map and data are always sent
+        seg_update_map = !primary || br.read(1);
+        seg_temporal_update = primary && seg_update_map && br.read(1);
+        if (primary && !br.read(1)) {
+            seg_id_pre_skip = primary->seg_id_pre_skip;
+            last_active_segment = primary->last_active_segment;
+            std::memcpy(seg_feature, primary->seg_feature, sizeof(seg_feature));
+            std::memcpy(seg_data, primary->seg_data, sizeof(seg_data));
+            return;
+        }
         for (int s = 0; s < 8; ++s) {
             for (int f = 0; f < SEG_FEATURES; ++f) {
                 seg_feature[s][f] = br.read(1);
@@ -390,8 +593,12 @@ private:
         delta_lf_multi = br.read(1);
     }
 
-    void parse_loop_filter(BitReader& br, const SequenceHeader& seq) {
+    void parse_loop_filter(BitReader& br, const SequenceHeader& seq, const FrameHeader* primary) {
         if (coded_lossless || intrabc) return;
+        if (primary) {
+            std::memcpy(lf_ref_deltas, primary->lf_ref_deltas, sizeof(lf_ref_deltas));
+            std::memcpy(lf_mode_deltas, primary->lf_mode_deltas, sizeof(lf_mode_deltas));
+        }
         lf_level[0] = static_cast<uint8_t>(br.read(6));
         lf_level[1] = static_cast<uint8_t>(br.read(6));
         if (!seq.mono && (lf_level[0] || lf_level[1])) {
@@ -438,10 +645,21 @@ private:
         lr_size_log2[1] = lr_size_log2[2] = static_cast<uint8_t>(6 + shift - uv_shift);
     }
 
-    bool parse_film_grain(BitReader& br, const SequenceHeader& seq) {
+    bool parse_film_grain(BitReader& br, const SequenceHeader& seq, const FrameHeader* const* refs) {
         if (!seq.film_grain || (!show && !showable) || !br.read(1)) return true;
         grain.apply = true;
         grain.seed = static_cast<uint16_t>(br.read(16));
+        if (type == INTER_FRAME && !br.read(1)) {
+            const uint8_t idx = static_cast<uint8_t>(br.read(3));
+            for (uint8_t slot : ref_frame_idx) {
+                if (slot != idx) continue;
+                const uint16_t seed = grain.seed;
+                grain = refs[slot]->grain;
+                grain.seed = seed;
+                return true;
+            }
+            return false;
+        }
         static constexpr uint32_t kMaxPoints[3] = {14, 10, 10};
         const auto points = [&](int p) {
             const uint32_t n = br.read(4);

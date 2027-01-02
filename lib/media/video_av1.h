@@ -1,6 +1,5 @@
-// AV1 decoder for key frames and intra-only frames (AVIF, still pictures) of all profiles, written from the
-// AV1 Bitstream & Decoding Process Specification. Frames with inter prediction are refused.
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Native AV1 picture and inter-frame decoding from the AV1 Bitstream & Decoding Process Specification.
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
@@ -34,7 +33,9 @@ public:
         window_ = 0;
         range_ = 1u << 15;
         count_ = -15;
+        padded_bits_ = 0;
         adapt_ = adapt;
+        counts_.clear();
         refill();
     }
 
@@ -52,6 +53,7 @@ public:
         renormalize(prev - cur, cur);
         if (adapt_) {
             const int count = cdf[n - 1], rate = 3 + (count > 15) + (count > 31) + std::min(floor_log2(static_cast<uint32_t>(n)), 2);
+            if (!count) counts_.push_back(cdf + n - 1);
             for (int i = 0; i < s; ++i) cdf[i] = static_cast<uint16_t>(cdf[i] + ((32768 - cdf[i]) >> rate));
             for (int i = s; i < n - 1; ++i) cdf[i] = static_cast<uint16_t>(cdf[i] - (cdf[i] >> rate));
             cdf[n - 1] = static_cast<uint16_t>(count + (count < 32));
@@ -80,7 +82,30 @@ public:
         return v < m ? v : (v << 1) - m + bit();
     }
 
+    // AV1 exit_symbol(). The range decoder looks ahead into zero padding.
+    // At least one of those last 15 bits must still belong to the tile.
+    bool overrun() const { return padded_bits_ > static_cast<size_t>(count_ + 14); }
+
+    bool valid_end() const {
+        if (overrun()) return false;
+        // The termination bit is followed by zeros, including unread bytes.
+        const unsigned bits = static_cast<unsigned>(count_ + 15 - padded_bits_);
+        const auto* p = ptr_ - ((bits + 7) >> 3);
+        const unsigned stop = 1u << ((bits - 1) & 7);
+        if ((*p++ & (2 * stop - 1)) != stop) return false;
+        while (p < end_) if (*p++) return false;
+        return true;
+    }
+
+    // Counters belong to a tile. Only the probabilities cross a frame boundary.
+    // Tracking the first update also handles padded rows with fewer symbols.
+    void reset_counts() {
+        for (auto* count : counts_) *count = 0;
+        counts_.clear();
+    }
+
 private:
+    std::vector<uint16_t*> counts_;
     void renormalize(uint32_t range, uint32_t sub) {
         window_ -= static_cast<uint64_t>(sub) << 48;
         const int bits = 15 - floor_log2(range);
@@ -92,7 +117,9 @@ private:
     // The bits of the stream are inverted, behind its end follow zeros
     void refill() {
         while (count_ <= 40) {
-            const uint8_t b = ptr_ < end_ ? *ptr_++ : uint8_t(0);
+            uint8_t b = 0;
+            if (ptr_ < end_) b = *ptr_++;
+            else padded_bits_ += 8;
             window_ |= static_cast<uint64_t>(static_cast<uint8_t>(~b)) << (40 - count_);
             count_ += 8;
         }
@@ -101,6 +128,7 @@ private:
     const uint8_t *ptr_ = nullptr, *end_ = nullptr;
     uint64_t window_ = 0;
     uint32_t range_ = 0;
+    size_t padded_bits_ = 0;
     int count_ = 0; // bits below the 16 bits that are compared
     bool adapt_ = false;
 };
@@ -109,6 +137,35 @@ private:
 // CDFs that adapt within a tile
 // ============================================================================
 struct Cdfs {
+    uint16_t is_inter[4][2];
+    uint16_t skip_mode[3][2];
+    uint16_t segment_id_predicted[3][2];
+    uint16_t comp_mode[5][2];
+    uint16_t single_ref[3][6][2];
+    uint16_t comp_ref_type[5][2];
+    uint16_t comp_ref[3][3][2];
+    uint16_t comp_bwd_ref[3][2][2];
+    uint16_t uni_comp_ref[3][3][2];
+    uint16_t compound_mode[8][8];
+    uint16_t new_mv[6][2];
+    uint16_t zero_mv[2][2];
+    uint16_t ref_mv[6][2];
+    uint16_t drl_mode[3][2];
+    uint16_t mv_class0_fr[2][2][4];
+    uint16_t mv_fr[2][4];
+    uint16_t mv_class0_hp[2][2];
+    uint16_t mv_hp[2][2];
+    uint16_t interp_filter[16][3];
+    uint16_t motion_mode[22][3];
+    uint16_t use_obmc[22][2];
+    uint16_t inter_intra[3][2];
+    uint16_t inter_intra_mode[3][4];
+    uint16_t wedge_inter_intra[22][2];
+    uint16_t wedge_index[22][16];
+    uint16_t compound_idx[6][2];
+    uint16_t comp_group_idx[6][2];
+    uint16_t compound_type[22][2];
+    uint16_t y_mode[4][13];
     uint16_t intra_frame_y_mode[5][5][13], uv_mode[2][13][14], angle_delta[8][7], intrabc[2], partition[5][4][10];
     uint16_t tx_depth[4][3][3], txfm_split[21][2], filter_intra_mode[5], filter_intra[22][2], segment_id[3][8], skip[3][2];
     uint16_t palette_size[2][7][7], palette_color[2][7][5][8], palette_y_mode[7][3][2], palette_uv_mode[2][2];
@@ -116,12 +173,53 @@ struct Cdfs {
     uint16_t intra_tx_type_set1[2][13][7], intra_tx_type_set2[3][13][5];
     uint16_t inter_tx_type_set1[2][16], inter_tx_type_set2[12], inter_tx_type_set3[4][2];
     uint16_t cfl_sign[8], cfl_alpha[6][16], use_wiener[2], use_sgrproj[2], restoration_type[3];
-    uint16_t mv_joint[4], mv_class[2][11], mv_class0_bit[2][2], mv_bit[2][10][2], mv_sign[2][2]; // of intrabc
+    uint16_t mv_joint[4], mv_class[2][11], mv_class0_bit[2][2], mv_bit[2][10][2], mv_sign[2][2];
     uint16_t txb_skip[5][13][2], eob_pt[7][2][2][11], eob_extra[5][2][9][2], dc_sign[2][3][2];
     uint16_t coeff_base_eob[5][2][4][3], coeff_base[5][2][42][4], coeff_br[5][2][21][4];
 
+    // Intra block copy has an independent set of MV probabilities.
+    void init_mv() {
+        const auto set = []<class T>(T& dst, const T& src) { std::memcpy(&dst, &src, sizeof(T)); };
+        set(mv_class0_fr, tab::cdf_mv_class0_fr);
+        set(mv_fr, tab::cdf_mv_fr);
+        set(mv_joint, tab::cdf_mv_joint);
+        set(mv_class, tab::cdf_mv_class);
+        for (int c = 0; c < 2; ++c) {
+            set(mv_hp[c], tab::cdf_mv_hp);
+            set(mv_class0_hp[c], tab::cdf_mv_class0_hp);
+            set(mv_class0_bit[c], tab::cdf_mv_class0_bit);
+            set(mv_bit[c], tab::cdf_mv_bit);
+            set(mv_sign[c], tab::cdf_mv_sign);
+        }
+    }
+
     void init(int base_q) {
         const auto set = []<class T>(T& dst, const T& src) { std::memcpy(&dst, &src, sizeof(T)); };
+        set(is_inter, tab::cdf_is_inter);
+        set(skip_mode, tab::cdf_skip_mode);
+        set(segment_id_predicted, tab::cdf_segment_id_predicted);
+        set(comp_mode, tab::cdf_comp_mode);
+        set(single_ref, tab::cdf_single_ref);
+        set(comp_ref_type, tab::cdf_comp_ref_type);
+        set(comp_ref, tab::cdf_comp_ref);
+        set(comp_bwd_ref, tab::cdf_comp_bwd_ref);
+        set(uni_comp_ref, tab::cdf_uni_comp_ref);
+        set(compound_mode, tab::cdf_compound_mode);
+        set(new_mv, tab::cdf_new_mv);
+        set(zero_mv, tab::cdf_zero_mv);
+        set(ref_mv, tab::cdf_ref_mv);
+        set(drl_mode, tab::cdf_drl_mode);
+        set(interp_filter, tab::cdf_interp_filter);
+        set(motion_mode, tab::cdf_motion_mode);
+        set(use_obmc, tab::cdf_use_obmc);
+        set(inter_intra, tab::cdf_inter_intra);
+        set(inter_intra_mode, tab::cdf_inter_intra_mode);
+        set(wedge_inter_intra, tab::cdf_wedge_inter_intra);
+        set(wedge_index, tab::cdf_wedge_index);
+        set(compound_idx, tab::cdf_compound_idx);
+        set(comp_group_idx, tab::cdf_comp_group_idx);
+        set(compound_type, tab::cdf_compound_type);
+        set(y_mode, tab::cdf_y_mode);
         set(intra_frame_y_mode, tab::cdf_intra_frame_y_mode);
         set(uv_mode, tab::cdf_uv_mode);
         set(angle_delta, tab::cdf_angle_delta);
@@ -151,13 +249,7 @@ struct Cdfs {
         set(use_wiener, tab::cdf_use_wiener);
         set(use_sgrproj, tab::cdf_use_sgrproj);
         set(restoration_type, tab::cdf_restoration_type);
-        set(mv_joint, tab::cdf_mv_joint);
-        set(mv_class, tab::cdf_mv_class);
-        for (int c = 0; c < 2; ++c) {
-            set(mv_class0_bit[c], tab::cdf_mv_class0_bit);
-            set(mv_bit[c], tab::cdf_mv_bit);
-            set(mv_sign[c], tab::cdf_mv_sign);
-        }
+        init_mv();
         const int q = base_q <= 20 ? 0 : base_q <= 60 ? 1 : base_q <= 120 ? 2 : 3;
         set(txb_skip, tab::cdf_txb_skip[q]);
         set(eob_pt, tab::cdf_eob_pt[q]);
@@ -188,7 +280,21 @@ struct Plane {
     const Px* at(int x, int y) const { return data.data() + (y + kBorder) * stride + x + kBorder; }
 };
 
+struct Mv {
+    int16_t row = 0, col = 0;
+    bool operator==(const Mv&) const = default;
+};
+
+struct MotionField {
+    Mv mv;
+    int distance = 0;
+};
+
 struct Picture {
+    FrameHeader header;
+    Cdfs context;
+    std::vector<MotionField> motion;
+    std::vector<uint8_t> segments;
     int width = 0, height = 0, bit_depth = 8;
     bool mono = false, key_frame = false, showable = false;
     uint8_t ss_x = 0, ss_y = 0;
@@ -201,11 +307,6 @@ struct Picture {
     int plane_height(int p) const { return p ? (height + ss_y) >> ss_y : height; }
 };
 
-struct Mv {
-    int16_t row = 0, col = 0;
-    bool operator==(const Mv&) const = default;
-};
-
 enum RefFrame : int8_t { REF_NOT_DECODED = -1, INTRA_FRAME = 0 };
 
 // Kept for each 4x4 samples of the frame
@@ -213,7 +314,10 @@ struct ModeInfo {
     uint8_t size = 0, y_mode = 0, uv_mode = 0, segment_id = 0;
     uint8_t tx_size = 0; // InterTxSizes
     bool skip = false, is_inter = false;
-    int8_t ref = REF_NOT_DECODED;
+    int8_t ref = REF_NOT_DECODED, ref2 = -1;
+    bool skip_mode = false, seg_predicted = false;
+    uint8_t filters[2] = {}, compound_type = 0;
+    Mv mv2;
     uint8_t palette_size[2] = {};
     int8_t delta_lf[4] = {};
     Mv mv;
@@ -274,6 +378,12 @@ public:
         return true;
     }
 
+    bool has_sequence() const { return have_seq_; }
+    void restore_sequence(const SequenceHeader& config) {
+        seq_ = config;
+        have_seq_ = !seq_.operating_points.empty();
+    }
+
     const SequenceHeader& sequence() const { return seq_; }
     const FrameHeader& frame() const { return hdr_; }
 
@@ -327,13 +437,25 @@ private:
             if (!have_seq_) return false;
             if (have_frame_) return type != OBU_FRAME; // a copy of the header
             hdr_ = FrameHeader{};
-            if (!hdr_.parse(br, seq_, temporal_id, spatial_id)) {
+            const FrameHeader* refs[8] = {};
+            for (int i = 0; i < 8; ++i)
+                if (slots_[i]) refs[i] = &slots_[i]->header;
+            if (!hdr_.parse(br, seq_, temporal_id, spatial_id, refs)) {
                 // Frames that refer to this one cannot be shown either
                 for (Picture*& s : slots_) s = nullptr;
                 return false;
             }
             if (++pictures_ > kMaxPicturesPerPacket) return false;
             if (hdr_.show_existing) return type != OBU_FRAME && show_existing(shown);
+            for (int i = 0; i < 8; ++i)
+                if (hdr_.invalid_slots & (1 << i)) slots_[i] = nullptr;
+            if (!hdr_.intra()) {
+                for (int ref = 1; ref <= 7; ++ref) {
+                    const Picture* p = reference(ref);
+                    if (!p || p->bit_depth != seq_.bit_depth || p->ss_x != seq_.ss_x ||
+                        p->ss_y != seq_.ss_y || p->mono != seq_.mono) return false;
+                }
+            }
             start_frame();
             have_frame_ = true;
             if (type != OBU_FRAME) return true;
@@ -372,6 +494,12 @@ private:
         return true;
     }
 
+    Picture* reference(int ref) const { return slots_[hdr_.ref_frame_idx[ref - 1]]; }
+
+    const Picture* primary_reference() const {
+        return hdr_.primary_ref_frame == 7 ? nullptr : reference(1 + hdr_.primary_ref_frame);
+    }
+
     void start_frame() {
         cur_ = nullptr;
         cur_ = new_picture();
@@ -386,6 +514,15 @@ private:
         p.key_frame = hdr_.type == KEY_FRAME;
         p.showable = hdr_.showable;
         p.grain = hdr_.grain;
+        p.header = hdr_;
+        p.motion.clear();
+        p.segments.clear();
+        // Otherwise the selected tile supplies the saved context in decode_tile_group.
+        if (hdr_.disable_frame_end_update_cdf) {
+            if (const auto* primary = primary_reference()) p.context = primary->context;
+            else p.context.init(hdr_.base_q);
+        }
+        project_motion();
         planes_ = seq_.planes();
         // Blocks can reach beyond the frame by nearly a superblock
         const int w = (hdr_.mi_cols * 4 + 127) & ~127, h = (hdr_.mi_rows * 4 + 127) & ~127;
@@ -455,6 +592,29 @@ private:
     void finish_frame(const Picture*& shown) {
         have_frame_ = false;
         filter_frame();
+        if (hdr_.refresh_flags && hdr_.seg_enabled) {
+            cur_->segments.resize(size_t(hdr_.mi_rows) * hdr_.mi_cols);
+            for (int r = 0; r < hdr_.mi_rows; ++r)
+                for (int c = 0; c < hdr_.mi_cols; ++c)
+                    cur_->segments[r * hdr_.mi_cols + c] = mode_info(r, c).segment_id;
+        }
+        // Save one backward-looking motion vector per 8x8 for future projection.
+        if (hdr_.refresh_flags && seq_.ref_frame_mvs && !hdr_.intra()) {
+            // The projected field is dead once every tile has finished.
+            cur_->motion.assign(size_t(hdr_.mi_rows / 2) * (hdr_.mi_cols / 2), MotionField{});
+            for (int r = 1; r < hdr_.mi_rows; r += 2) {
+                for (int c = 1; c < hdr_.mi_cols; c += 2) {
+                    const auto& m = mode_info(r, c);
+                    auto& field = cur_->motion[(r / 2) * (hdr_.mi_cols / 2) + c / 2];
+                    const auto save = [&](int ref, Mv mv) {
+                        if (ref > 0 && ref_distance(ref) < 0 && std::abs(mv.row) < 4096 && std::abs(mv.col) < 4096)
+                            field = {mv, -ref_distance(ref)};
+                    };
+                    save(m.ref, m.mv);
+                    save(m.ref2, m.mv2);
+                }
+            }
+        }
         for (int i = 0; i < 8; ++i)
             if (hdr_.refresh_flags & (1 << i)) slots_[i] = cur_;
         if (hdr_.show) shown = output(*cur_);
@@ -486,7 +646,10 @@ private:
         col_start_ = hdr_.tile_col_starts[static_cast<size_t>(tile_col)];
         col_end_ = hdr_.tile_col_starts[static_cast<size_t>(tile_col) + 1];
         sd_.init(data, size, !hdr_.disable_cdf_update);
-        cdf_.init(hdr_.base_q);
+        // All tiles start with the same frame context, including tiles after
+        // the one selected to supply the next frame's probabilities.
+        if (const auto* primary = primary_reference()) cdf_ = primary->context;
+        else cdf_.init(hdr_.base_q);
         qindex_ = hdr_.base_q;
         update_quantizers();
         for (int p = 0; p < planes_; ++p) {
@@ -507,8 +670,15 @@ private:
                 read_deltas_ = hdr_.delta_q;
                 clear_decoded_flags(r, c, step);
                 read_restoration(r, c, step);
-                if (!decode_partition(r, c, sb_size)) return false;
+                if (!decode_partition(r, c, sb_size) || sd_.overrun()) return false;
             }
+        }
+        if (!hdr_.intra() && !sd_.valid_end()) return false;
+        // Only the context update tile exports probabilities to future frames.
+        if (!hdr_.disable_frame_end_update_cdf && tile_row * hdr_.tile_cols() + tile_col == hdr_.context_update_tile_id) {
+            sd_.reset_counts();
+            cur_->context = cdf_;
+            if (hdr_.intrabc) cur_->context.init_mv();
         }
         return true;
     }
@@ -584,6 +754,12 @@ private:
         bool has_chroma = false, avail_u = false, avail_l = false, avail_u_uv = false, avail_l_uv = false;
         bool skip = false, is_inter = false, lossless = false, filter_intra = false, var_tx = false;
         int segment = 0, tx_size = 0;
+        int ref = INTRA_FRAME, ref2 = -1;
+        bool skip_mode = false, seg_predicted = false, wedge_interintra = false;
+        int motion_mode = 0, filters[2] = {}, compound_type = 0, interintra_mode = 0;
+        int wedge_index = 0, wedge_sign = 0, mask_type = 0;
+        int num_samples = 0, samples[8][4];
+        Mv mv2;
         int y_mode = DC_PRED, uv_mode = DC_PRED, angle[2] = {}, filter_intra_mode = 0, cfl_alpha[2] = {};
         int palette_size[2] = {};
         Mv mv;
@@ -611,13 +787,16 @@ private:
         }
         use_.block_sizes |= 1u << size;
 
-        if (!read_intra_frame_mode_info(b)) return false;
+        if (!read_mode_info(b)) return false;
         for (int p = 0; p < 2; ++p)
             if (b.palette_size[p]) read_color_map(b, p);
         read_block_tx_size(b);
         if (b.skip) reset_block_context(b);
         store_mode_info(b);
-        if (b.is_inter) predict_intrabc(b);
+        if (b.is_inter) {
+            if (b.ref == INTRA_FRAME) predict_intrabc(b);
+            else if (!predict_inter(b)) return false;
+        }
         return residual(b);
     }
 
@@ -629,7 +808,14 @@ private:
         m.tx_size = static_cast<uint8_t>(b.tx_size);
         m.skip = b.skip;
         m.is_inter = b.is_inter;
-        m.ref = INTRA_FRAME;
+        m.ref = static_cast<int8_t>(b.ref);
+        m.ref2 = static_cast<int8_t>(b.ref2);
+        m.skip_mode = b.skip_mode;
+        m.seg_predicted = b.seg_predicted;
+        m.filters[0] = static_cast<uint8_t>(b.filters[0]);
+        m.filters[1] = static_cast<uint8_t>(b.filters[1]);
+        m.compound_type = static_cast<uint8_t>(b.compound_type);
+        m.mv2 = b.mv2;
         m.mv = b.mv;
         for (int p = 0; p < 2; ++p) m.palette_size[p] = static_cast<uint8_t>(b.palette_size[p]);
         std::memcpy(m.delta_lf, delta_lf_, sizeof(m.delta_lf));
@@ -663,30 +849,42 @@ private:
         }
     }
 
-    // Section 5.11.7
-    bool read_intra_frame_mode_info(Block& b) {
-        if (hdr_.seg_id_pre_skip && !read_segment_id(b)) return false;
-        if (hdr_.seg_id_pre_skip && hdr_.seg_active(b.segment, SEG_SKIP)) {
-            b.skip = true;
-        } else {
-            const int ctx = (b.avail_u && mode_info(b.row - 1, b.col).skip) + (b.avail_l && mode_info(b.row, b.col - 1).skip);
-            b.skip = sd_.boolean(cdf_.skip[ctx]);
-        }
-        if (!hdr_.seg_id_pre_skip && !read_segment_id(b)) return false;
+    // Sections 5.11.7 and 5.11.15 share skip, quantizer and intra syntax.
+    bool read_mode_info(Block& b) {
+        const auto* up = b.avail_u ? &mode_info(b.row - 1, b.col) : nullptr;
+        const auto* left = b.avail_l ? &mode_info(b.row, b.col - 1) : nullptr;
+        const bool pre = hdr_.seg_id_pre_skip || (hdr_.seg_enabled && !hdr_.seg_update_map);
+        if (pre && !read_segment_id(b)) return false;
+        const bool seg_ref = hdr_.seg_active(b.segment, SEG_REF_FRAME);
+        const bool global = hdr_.seg_active(b.segment, SEG_GLOBALMV);
+        const bool skip = hdr_.seg_active(b.segment, SEG_SKIP);
+        if (hdr_.skip_mode_present && !seg_ref && !global && !skip && std::min(b.w4, b.h4) >= 2)
+            b.skip_mode = sd_.boolean(cdf_.skip_mode[(up && up->skip_mode) + (left && left->skip_mode)]);
+        b.skip = b.skip_mode || skip || sd_.boolean(cdf_.skip[(up && up->skip) + (left && left->skip)]);
+        if (!pre && !read_segment_id(b)) return false;
         b.lossless = hdr_.lossless[b.segment];
         use_.lossless += b.lossless;
         read_cdef(b);
         read_delta_q_lf(b);
         read_deltas_ = false;
 
-        if (hdr_.intrabc && sd_.boolean(cdf_.intrabc)) {
-            b.is_inter = true;
-            ++use_.intrabc;
-            return read_intrabc_mv(b);
+        if (!hdr_.intra()) {
+            const int intra = (up && up->ref == 0) + (left && left->ref == 0);
+            const int ctx = up && left ? (intra == 2 ? 3 : intra) : intra * 2;
+            b.is_inter = b.skip_mode || (seg_ref ? hdr_.seg_data[b.segment][SEG_REF_FRAME] != 0
+                                               : global || sd_.boolean(cdf_.is_inter[ctx]));
+            if (b.is_inter) return read_inter_block(b, up, left);
+            b.y_mode = sd_.symbol<13>(cdf_.y_mode[tab::size_group[b.size]]);
+        } else {
+            if (hdr_.intrabc && sd_.boolean(cdf_.intrabc)) {
+                b.is_inter = true;
+                ++use_.intrabc;
+                return read_intrabc_mv(b);
+            }
+            const int above = up ? up->y_mode : int(DC_PRED);
+            const int l = left ? left->y_mode : int(DC_PRED);
+            b.y_mode = sd_.symbol<13>(cdf_.intra_frame_y_mode[tab::intra_mode_context[above]][tab::intra_mode_context[l]]);
         }
-        const int above = b.avail_u ? mode_info(b.row - 1, b.col).y_mode : int(DC_PRED);
-        const int left = b.avail_l ? mode_info(b.row, b.col - 1).y_mode : int(DC_PRED);
-        b.y_mode = sd_.symbol<13>(cdf_.intra_frame_y_mode[tab::intra_mode_context[above]][tab::intra_mode_context[left]]);
         const auto read_angle = [&](int mode) {
             return b.size >= BLOCK_8X8 && is_directional(mode) ? sd_.symbol<7>(cdf_.angle_delta[mode - V_PRED]) - 3 : 0;
         };
@@ -713,6 +911,23 @@ private:
     // Sections 5.11.8 and 5.11.9
     bool read_segment_id(Block& b) {
         if (!hdr_.seg_enabled) return true;
+        if (!hdr_.intra() && hdr_.seg_temporal_update && !(b.skip && !hdr_.seg_id_pre_skip)) {
+            const int ctx = (b.avail_u && mode_info(b.row - 1, b.col).seg_predicted) +
+                            (b.avail_l && mode_info(b.row, b.col - 1).seg_predicted);
+            b.seg_predicted = sd_.boolean(cdf_.segment_id_predicted[ctx]);
+        }
+        if (!hdr_.intra() && (!hdr_.seg_update_map || b.seg_predicted)) {
+            const auto* primary = primary_reference();
+            if (primary && !primary->segments.empty() && primary->header.mi_cols == hdr_.mi_cols &&
+                primary->header.mi_rows == hdr_.mi_rows) {
+                b.segment = 7;
+                for (int r = b.row; r < std::min(b.row + b.h4, hdr_.mi_rows); ++r)
+                    for (int c = b.col; c < std::min(b.col + b.w4, hdr_.mi_cols); ++c)
+                        b.segment = std::min(b.segment, int(primary->segments[r * hdr_.mi_cols + c]));
+            }
+            use_.segments |= 1u << b.segment;
+            return true;
+        }
         const int up = b.avail_u ? mode_info(b.row - 1, b.col).segment_id : -1;
         const int left = b.avail_l ? mode_info(b.row, b.col - 1).segment_id : -1;
         const int corner = b.avail_u && b.avail_l ? mode_info(b.row - 1, b.col - 1).segment_id : -1;
@@ -966,108 +1181,26 @@ private:
         b.tx_size = tx;
     }
 
+#include "media/video_av1_motion.h"
+#include "media/video_av1_inter.h"
+#include "media/video_av1_predict.h"
+
     // ------------------------------------------------------------------------
     // Intra block copy (sections 5.11.26, 5.11.31 and 7.10.2)
     // ------------------------------------------------------------------------
-    struct MvStack {
-        static constexpr int kMax = 8;
-        Mv mv[kMax];
-        int weight[kMax] = {}, count = 0;
-
-        void add(Mv v, int w) {
-            const auto round = [](int c) { return static_cast<int16_t>(c > 0 ? ((c + 3) >> 3) * 8 : -(((3 - c) >> 3) * 8)); };
-            v = {round(v.row), round(v.col)};
-            for (int i = 0; i < count; ++i) {
-                if (mv[i] == v) {
-                    weight[i] += w;
-                    return;
-                }
-            }
-            if (count == kMax) return;
-            mv[count] = v;
-            weight[count++] = w;
-        }
-        void sort(int from, int to) {
-            for (int i = from + 1; i < to; ++i) {
-                for (int j = i; j > from && weight[j - 1] < weight[j]; --j) {
-                    std::swap(weight[j - 1], weight[j]);
-                    std::swap(mv[j - 1], mv[j]);
-                }
-            }
-        }
-    };
-
-    void build_intrabc_stack(const Block& b, MvStack& s) {
-        const auto point = [&](int row, int col, int weight) {
-            if (!is_inside(row, col)) return;
-            const ModeInfo& m = mode_info(row, col);
-            if (m.ref == INTRA_FRAME && m.is_inter) s.add(m.mv, weight);
-        };
-        const auto scan = [&](bool rows, int delta) {
-            const int size4 = rows ? b.w4 : b.h4, pos = rows ? b.col : b.row, across = rows ? b.row : b.col;
-            const int end = std::min({size4, (rows ? hdr_.mi_cols : hdr_.mi_rows) - pos, 16});
-            const bool far = delta < -1;
-            if (far) delta += across & 1;
-            for (int i = 0; i < end;) {
-                const int along = pos + i + (far ? 1 - (pos & 1) : 0);
-                const int row = rows ? across + delta : along, col = rows ? along : across + delta;
-                if (!is_inside(row, col)) break;
-                const int cand = mode_info(row, col).size;
-                int len = std::min<int>(size4, rows ? tab::block_w4[cand] : tab::block_h4[cand]);
-                if (far) len = std::max(2, len);
-                if (size4 >= 16) len = std::max(4, len);
-                point(row, col, len * 2);
-                i += len;
-            }
-        };
-        scan(true, -1);
-        scan(false, -1);
-        if (std::max(b.w4, b.h4) <= 16) point(b.row - 1, b.col + b.w4, 4);
-        const int nearest = s.count;
-        for (int i = 0; i < nearest; ++i) s.weight[i] += 640;
-        point(b.row - 1, b.col - 1, 4);
-        scan(true, -3);
-        scan(false, -3);
-        if (b.h4 > 1) scan(true, -5);
-        if (b.w4 > 1) scan(false, -5);
-        s.sort(0, nearest);
-        s.sort(nearest, s.count);
-        for (int i = 0; i < s.count; ++i) {
-            const auto clamp = [](int v, int pos, int size4, int end) {
-                const int border = 128 + size4 * 32;
-                return static_cast<int16_t>(std::clamp(v, -pos * 32 - border, (end - size4 - pos) * 32 + border));
-            };
-            s.mv[i] = {clamp(s.mv[i].row, b.row, b.h4, hdr_.mi_rows), clamp(s.mv[i].col, b.col, b.w4, hdr_.mi_cols)};
-        }
-    }
-
-    int read_mv_component(int c) {
-        const bool sign = sd_.boolean(cdf_.mv_sign[c]);
-        const int cls = sd_.symbol<11>(cdf_.mv_class[c]);
-        int mag;
-        if (!cls) {
-            mag = ((sd_.boolean(cdf_.mv_class0_bit[c]) << 3) | 7) + 1;
-        } else {
-            int d = 0;
-            for (int i = 0; i < cls; ++i) d |= sd_.boolean(cdf_.mv_bit[c][i]) << i;
-            mag = (2 << (cls + 2)) + ((d << 3) | 7) + 1;
-        }
-        return sign ? -mag : mag;
-    }
-
     bool read_intrabc_mv(Block& b) {
-        MvStack s;
-        build_intrabc_stack(b, s);
-        Mv pred = s.mv[0];
-        if (pred == Mv{}) pred = s.mv[1];
+        InterMvStack s;
+        build_mv_stack(b, s, INTRA_FRAME);
+        Mv pred = s.entries[0].mv[0];
+        if (pred == Mv{}) pred = s.entries[1].mv[0];
         const int sb4 = seq_.sb128 ? 32 : 16;
         if (pred == Mv{}) {
             if (b.row - sb4 < row_start_) pred.col = static_cast<int16_t>(-(sb4 * 4 + 256) * 8);
             else pred.row = static_cast<int16_t>(-sb4 * 32);
         }
         const int joint = sd_.symbol<4>(cdf_.mv_joint);
-        const int row = pred.row + (joint >= 2 ? read_mv_component(0) : 0);
-        const int col = pred.col + (joint & 1 ? read_mv_component(1) : 0);
+        const int row = pred.row + (joint >= 2 ? read_inter_mv_component(0, true) : 0);
+        const int col = pred.col + (joint & 1 ? read_inter_mv_component(1, true) : 0);
         if (std::abs(row) >= 1 << 14 || std::abs(col) >= 1 << 14 || (row & 7) || (col & 7)) return false;
         b.mv = {static_cast<int16_t>(row), static_cast<int16_t>(col)};
 
@@ -1600,23 +1733,9 @@ private:
     }
 
     int read_subexp(int low, int high, int k, int ref) {
-        const auto recenter = [](int r, int v) { return v > 2 * r ? v : v & 1 ? r - ((v + 1) >> 1) : r + (v >> 1); };
-        const int count = high - low;
-        int mk = 0, v = 0;
-        for (int i = 0;; ++i) {
-            const int bits = i ? k + i - 1 : k;
-            if (count <= mk + 3 * (1 << bits)) {
-                v = sd_.uniform(count - mk) + mk;
-                break;
-            }
-            if (!sd_.bit()) {
-                v = sd_.literal(bits) + mk;
-                break;
-            }
-            mk += 1 << bits;
-        }
-        const int r = ref - low;
-        return low + (2 * r <= count ? recenter(r, v) : count - 1 - recenter(count - 1 - r, v));
+        return read_subexp_with_ref(low, high, k, ref, [&] { return sd_.bit(); },
+                                    [&](int bits) { return sd_.literal(bits); },
+                                    [&](int count) { return sd_.uniform(count); });
     }
 
     // ------------------------------------------------------------------------
@@ -1656,11 +1775,15 @@ private:
         int level = hdr_.lf_level[i];
         if (hdr_.delta_lf) level = std::clamp(level + m.delta_lf[hdr_.delta_lf_multi ? i : 0], 0, 63);
         if (hdr_.seg_active(m.segment_id, SEG_ALT_LF + i)) level = std::clamp(level + hdr_.seg_data[m.segment_id][SEG_ALT_LF + i], 0, 63);
-        if (hdr_.lf_delta) level = std::clamp(level + hdr_.lf_ref_deltas[INTRA_FRAME] * (1 << (level >> 5)), 0, 63);
+        if (hdr_.lf_delta) {
+            const bool mode = m.y_mode >= NEARESTMV && m.y_mode != GLOBALMV && m.y_mode != GLOBAL_GLOBALMV;
+            const int delta = m.ref > 0 ? hdr_.lf_ref_deltas[m.ref] + hdr_.lf_mode_deltas[mode] : hdr_.lf_ref_deltas[0];
+            level = std::clamp(level + delta * (1 << (level >> 5)), 0, 63);
+        }
         return level;
     }
 
-    // Sections 7.14.2 and 7.14.3. Returns the taps, 0 is no edge. All blocks are intra ones here, and have edges at
+    // Sections 7.14.2 and 7.14.3. Returns the taps, 0 is no edge. Intra blocks have edges at
     // every transform; skipped inter blocks would have them only at the edges of the block.
     int find_edge(int p, bool vertical, int row, int col, int& level) {
         const int sx = p ? seq_.ss_x : 0, sy = p ? seq_.ss_y : 0;
@@ -1669,7 +1792,12 @@ private:
         const int size = log2[*tx], pos = (vertical ? col >> sx : row >> sy) * 4;
         if (pos & ((1 << size) - 1)) return 0;
         const int prev = log2[vertical ? tx[-1] : tx[-mi_stride_]], i = p ? p + 1 : vertical ? 0 : 1;
-        level = filter_level(mode_info(row | sy, col | sx), i);
+        const ModeInfo& m = mode_info(row | sy, col | sx);
+        if (m.skip && m.ref > 0) {
+            const int plane_size = tab::subsampled_size[m.size][sx][sy];
+            if (plane_size >= BLOCK_SIZES || (pos & (4 * (vertical ? tab::block_w4[plane_size] : tab::block_h4[plane_size]) - 1))) return 0;
+        }
+        level = filter_level(m, i);
         if (!level) level = filter_level(vertical ? mode_info(row | sy, (col | sx) - (1 << sx)) : mode_info((row | sy) - (1 << sy), col | sx), i);
         if (!level) return 0;
         const int base = std::min(size, prev);
@@ -1865,11 +1993,15 @@ class Av1VideoDecoder final : public VideoDecoder {
 public:
     bool open(const StreamInfo& stream) override {
         if (stream.codec != CodecId::Av1) return false;
-        reset();
-        // The av1C box can hold the sequence header behind its 4 bytes
+        // Keep the av1C configuration across seeks, but discard all decoded references.
+        decoder_.reset();
+        config_ = {};
         const auto& extra = stream.extradata;
-        if (extra.size() > 4 && (extra[0] & 0x7f) == 1)
-            decoder_.decode(extra.data() + 4, extra.size() - 4, [](const av1_detail::Picture&) {});
+        if (extra.size() > 4 && (extra[0] & 0x7f) == 1) {
+            if (!decoder_.decode(extra.data() + 4, extra.size() - 4, [](const av1_detail::Picture&) {})) return false;
+            if (decoder_.has_sequence()) config_ = decoder_.sequence();
+            reset();
+        }
         return true;
     }
 
@@ -1879,7 +2011,10 @@ public:
         container_color_ = {primaries, transfer, matrix, full_range};
     }
 
-    void reset() override { decoder_.reset(); }
+    void reset() override {
+        decoder_.reset();
+        if (!config_.operating_points.empty()) decoder_.restore_sequence(config_);
+    }
 
     // Returns the last picture that the packet shows
     bool decode(const Packet& pkt, VideoFrame& out) override {
@@ -1913,6 +2048,7 @@ private:
     }
 
     av1_detail::Decoder decoder_;
+    av1_detail::SequenceHeader config_;
     bool has_container_color_ = false;
     av1_detail::ColorInfo container_color_;
 };

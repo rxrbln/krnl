@@ -1,5 +1,5 @@
 // Host unit test suite for krnl/lib/media (image, demux, audio, video, pipeline)
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "media/media.h"
@@ -845,6 +845,68 @@ void test_vp9_and_av1_video_decoders() {
         auto cut = media::create_video_decoder(av1st);
         av1pk.data.assign(kStill, kStill + n);
         CHECK(!cut->decode(av1pk, av1f));
+    }
+
+    // A lossless 32x16 white bar moving four pixels per frame (libaom,
+    // realtime, no lag). Each temporal unit is its own playback packet.
+    static const uint8_t kMovingBar[] = {
+        0x12, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x1f, 0xfc, 0xda, 0xf9,
+        0x00, 0x40, 0x32, 0x14, 0x10, 0x00, 0x80, 0x00, 0xed, 0x32, 0x24, 0x90,
+        0x22, 0xa4, 0x1d, 0x58, 0x8b, 0x89, 0xc6, 0x39, 0xa8, 0x10, 0xf9, 0x84,
+        0x12, 0x00, 0x32, 0x20, 0x30, 0x03, 0x80, 0x80, 0xfd, 0xf8, 0x46, 0x80,
+        0x01, 0x00, 0xec, 0x56, 0x97, 0x91, 0x4d, 0x3a, 0x96, 0xc7, 0x51, 0x27,
+        0x6f, 0x7a, 0xbe, 0x1f, 0x0f, 0x69, 0x62, 0xb5, 0x98, 0x08, 0xf0, 0x50,
+        0x12, 0x00, 0x32, 0x0f, 0x30, 0x04, 0x01, 0x05, 0x7d, 0xf8, 0x46, 0x80,
+        0x01, 0x00, 0xef, 0xa6, 0xd4, 0xcc, 0xec,
+    };
+    auto moving = media::create_video_decoder(av1st);
+    const auto bar = [&](int i, size_t begin, size_t end) {
+        media::Packet pkt;
+        pkt.data.assign(kMovingBar + begin, kMovingBar + end);
+        pkt.pts_us = i * 200000;
+        pkt.duration_us = 200000;
+        media::VideoFrame frame;
+        if (!moving->decode(pkt, frame) || !frame.valid() || frame.width != 32 || frame.height != 16 ||
+            frame.pts_us != pkt.pts_us || frame.duration_us != pkt.duration_us) return false;
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                const int want = x >= i * 4 && x < i * 4 + 8 ? 255 : 0;
+                const uint8_t* px = frame.rgba.data() + 4 * (32 * y + x);
+                if (px[0] != want || px[1] != want || px[2] != want || px[3] != 255) return false;
+            }
+        }
+        return true;
+    };
+    CHECK(bar(0, 0, 36));
+    CHECK(bar(1, 36, 72));
+    CHECK(bar(2, 72, sizeof(kMovingBar)));
+    moving->reset();
+    media::Packet orphan;
+    // A sequence header alone cannot supply the missing reference picture.
+    orphan.data.assign(kMovingBar, kMovingBar + 14);
+    orphan.data.insert(orphan.data.end(), kMovingBar + 38, kMovingBar + 72);
+    CHECK(!moving->decode(orphan, av1f));
+    CHECK(bar(0, 0, 36) && bar(1, 36, 72));
+
+    // Shorten the tile and its enclosing OBU together. Range-decoder
+    // padding must not complete a truncated reference frame.
+    media::Packet truncated;
+    truncated.data.assign(kMovingBar + 36, kMovingBar + 64);
+    truncated.data[3] -= 8;
+    CHECK(bar(0, 0, 36) && !moving->decode(truncated, av1f));
+    CHECK(bar(0, 0, 36) && bar(1, 36, 72));
+
+    // A container can supply the sequence header only once, in av1C.
+    // Seeking back to a sync sample must not require an in-band copy.
+    media::StreamInfo configured = av1st;
+    configured.extradata = {0x81, 0, 0x0c, 0};
+    configured.extradata.insert(configured.extradata.end(), kMovingBar + 2, kMovingBar + 14);
+    moving = media::create_video_decoder(configured);
+    CHECK(moving && bar(0, 14, 36) && bar(1, 36, 72));
+    if (moving) {
+        moving->reset();
+        CHECK(!bar(1, 36, 72));
+        CHECK(bar(0, 14, 36) && bar(1, 36, 72));
     }
 
     // 7. Indeo 4 (IV41) keyframe + transparency mask via create_video_decoder(CodecId::Indeo4)

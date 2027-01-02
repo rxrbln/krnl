@@ -1,8 +1,8 @@
 #!/bin/sh
 # build.sh: AV1 decoder tests -> objs/host/av1-test/{av1_cmp,av1_gen,av1_fuzz}
-# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
-# Usage: build.sh [run [photo.y4m]]; run needs the programs of streams.sh and compares all pictures with dav1d
+# Usage: build.sh [run [photo.y4m]]; run needs the programs of streams.sh and inter.sh and compares all pictures with dav1d
 cd "$(dirname "$0")/../../.." || exit 1
 T=tests/host/av1-test O=objs/host/av1-test; mkdir -p "$O"
 F="-std=c++20 -g1 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -Iinclude -Iuser -Ilib"
@@ -13,6 +13,7 @@ g++ $F -O1 -fsanitize=address,undefined -fno-sanitize-recover=all $T/av1_fuzz.cc
 $T/streams.sh "$O/streams" ${2:+"$2"} || exit 1
 {
     for f in "$O"/streams/*.obu; do timeout 60 "$O/av1_cmp" "$f" "${f%.obu}.yuv"; done
+    $T/inter.sh "$O" || echo "FAIL inter-frame video"
     $T/known.sh "$O"
     # Random pictures with values that the transforms must not reach can differ, the first of them is 529
     $T/random.sh "$O" 1 500

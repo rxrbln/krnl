@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Extracts and checks the AV1 tables of the "AV1 Bitstream & Decoding Process Specification"
-# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 # Usage: with the .md files of https://github.com/AOMediaCodec/av1-spec in DIR
 #        gen_av1_tables.py DIR > lib/media/video_av1_tables.h
@@ -32,7 +32,18 @@ enum("DC_PRED V_PRED H_PRED D45_PRED D135_PRED D113_PRED D157_PRED D203_PRED D67
 TX = ("4x4 8x8 16x16 32x32 64x64 4x8 8x4 8x16 16x8 16x32 32x16 32x64 64x32 4x16 16x4 8x32 32x8 16x64 64x16").split()
 
 # name, C type, dimensions, name in the specification
+enum("WEDGE_HORIZONTAL WEDGE_VERTICAL WEDGE_OBLIQUE27 WEDGE_OBLIQUE63 WEDGE_OBLIQUE117 WEDGE_OBLIQUE153")
+
 TABLES = [
+    ("subpel_filters", "int16_t", [6, 16, 8], "Subpel_Filters"),
+    ("ii_weights_1d", "uint8_t", [128], "Ii_Weights_1d"),
+    ("wedge_master_oblique_even", "uint8_t", [64], "Wedge_Master_Oblique_Even"),
+    ("wedge_master_oblique_odd", "uint8_t", [64], "Wedge_Master_Oblique_Odd"),
+    ("wedge_master_vertical", "uint8_t", [64], "Wedge_Master_Vertical"),
+    ("wedge_codebook", "uint8_t", [3, 16, 3], "Wedge_Codebook"),
+    ("wedge_bits", "uint8_t", [22], "Wedge_Bits"),
+    ("warped_filters", "int16_t", [193, 8], "Warped_Filters"),
+    ("div_lut", "int16_t", [257], "Div_Lut"),
     ("block_w4", "uint8_t", [22], "Num_4x4_Blocks_Wide"), ("block_h4", "uint8_t", [22], "Num_4x4_Blocks_High"),
     ("size_group", "uint8_t", [22], "Size_Group"), ("max_tx_size_rect", "uint8_t", [22], "Max_Tx_Size_Rect"),
     ("max_tx_depth", "uint8_t", [22], "Max_Tx_Depth"), ("partition_subsize", "uint8_t", [10, 22], "Partition_Subsize"),
@@ -69,6 +80,34 @@ TABLES += [("scan_" + s, "uint16_t", [int(s.split("x")[0]) * int(s.split("x")[1]
 # CDFs: name, dimensions with the number of symbols last, names in the specification. Several tables become
 # one with a leading index, shorter rows are padded.
 CDFS = [
+    ("is_inter", [4, 2], "Is_Inter"),
+    ("skip_mode", [3, 2], "Skip_Mode"),
+    ("segment_id_predicted", [3, 2], "Segment_Id_Predicted"),
+    ("comp_mode", [5, 2], "Comp_Mode"),
+    ("single_ref", [3, 6, 2], "Single_Ref"),
+    ("comp_ref_type", [5, 2], "Comp_Ref_Type"),
+    ("comp_ref", [3, 3, 2], "Comp_Ref"),
+    ("comp_bwd_ref", [3, 2, 2], "Comp_Bwd_Ref"),
+    ("uni_comp_ref", [3, 3, 2], "Uni_Comp_Ref"),
+    ("compound_mode", [8, 8], "Compound_Mode"),
+    ("new_mv", [6, 2], "New_Mv"),
+    ("zero_mv", [2, 2], "Zero_Mv"),
+    ("ref_mv", [6, 2], "Ref_Mv"),
+    ("drl_mode", [3, 2], "Drl_Mode"),
+    ("mv_class0_fr", [2, 2, 4], "Mv_Class0_Fr"),
+    ("mv_fr", [2, 4], "Mv_Fr"),
+    ("mv_class0_hp", [2], "Mv_Class0_Hp"),
+    ("mv_hp", [2], "Mv_Hp"),
+    ("interp_filter", [16, 3], "Interp_Filter"),
+    ("motion_mode", [22, 3], "Motion_Mode"),
+    ("use_obmc", [22, 2], "Use_Obmc"),
+    ("inter_intra", [3, 2], "Inter_Intra"),
+    ("inter_intra_mode", [3, 4], "Inter_Intra_Mode"),
+    ("wedge_inter_intra", [22, 2], "Wedge_Inter_Intra"),
+    ("wedge_index", [22, 16], "Wedge_Index"),
+    ("compound_idx", [6, 2], "Compound_Idx"),
+    ("comp_group_idx", [6, 2], "Comp_Group_Idx"),
+    ("compound_type", [22, 2], "Compound_Type"),
     ("intra_frame_y_mode", [5, 5, 13], "Intra_Frame_Y_Mode"), ("y_mode", [4, 13], "Y_Mode"),
     ("uv_mode", [2, 13, 14], "Uv_Mode_Cfl_Not_Allowed Uv_Mode_Cfl_Allowed"), ("angle_delta", [8, 7], "Angle_Delta"),
     ("intrabc", [2], "Intrabc"),
@@ -104,11 +143,12 @@ def load(path):
     text = "\n".join(open(f, encoding="utf-8").read() for f in sorted(glob.glob(path + "/[01]*.md")))
     for m in re.finditer(r"^\| `(\w+)`\s*\|\s*(\d+)\s*\|", text, flags=re.M):
         NAMES.setdefault(m.group(1), int(m.group(2)))
+    text = re.sub(r"- +(?=[0-9])", "-", text)
     return re.sub(r"/\*.*?\*/", "", re.sub(r"//.*", "", text), flags=re.S)
 
 
 def parse(text, name):
-    m = re.search(r"^" + name + r"\s*(?:\[[^=]*\])\s*=\s*(?=\{)", text, flags=re.M)
+    m = re.search(r"^[ \t]*" + name + r"\s*(?:\[[^=]*\])\s*=\s*(?=\{)", text, flags=re.M)
     if not m:
         fail("no table " + name)
     stack = [[]]
@@ -176,7 +216,8 @@ def check(name, v):
         # The contexts need the coefficients to the right and below to be decoded first, which is in reverse order
         if any((p % w and at[p - 1] > at[p]) or (p >= w and at[p - w] > at[p]) for p in f):
             fail(name + ": wrong order")
-    if name == "upscale_filter" and any(sum(r) != 128 for r in v):
+    if name in ("upscale_filter", "subpel_filters", "warped_filters") and any(
+            sum(f[i:i + 8]) != 128 for i in range(0, len(f), 8)):
         fail(name + ": filter sum")
     if name in ("dc_qlookup", "ac_qlookup") and any(a > b for r in v for a, b in zip(r, r[1:])):
         fail(name + ": not monotonic")
@@ -232,7 +273,7 @@ def main():
     text = load(sys.argv[1])
     print("// AV1 tables, extracted from the AV1 Bitstream & Decoding Process Specification by")
     print("// scripts/gen_av1_tables.py, do not edit")
-    print("// Copyright (C) 2026 René Rebe <rene@exactco.de>")
+    print("// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>")
     print("// SPDX-License-Identifier: GPL-2.0-only\n")
     print("#pragma once\n\n#include <cstdint>\n\nnamespace media::av1_detail::tab {\n")
     total = 0
