@@ -20,7 +20,7 @@ namespace nv = gpu::video::nv12;
 namespace eu = fb::xe::eu;
 
 // Cross the 16-byte columns, 128-byte tile and 32-row boundaries in both planes.
-constexpr unsigned width = 134, height = 68, stride = 256, uv = stride * 96, pitch = 144;
+constexpr unsigned width = 134, height = 68, stride = 384, uv = stride * 96, pitch = 144;
 struct Buffers {
     uint8_t tiled[uv + stride * 64]{};
     uint32_t output[height][pitch]{};
@@ -42,9 +42,10 @@ void memory(void* data, const i::MemReq& r) {
     }
 }
 
-int main() {
+static void check(bool ten) {
+    const auto format = ten ? gpu::video::Format::P010 : gpu::video::Format::NV12;
     s::Module m;
-    assert(fb::INTEL_NS::video_shader(m) && s::validate(m));
+    assert(fb::INTEL_NS::video_shader(m, format) && s::validate(m));
     auto compile = [&](unsigned ip, unsigned threads) {
         eu::CgOptions o;
         o.gen = eu::gen_for_ip(ip);
@@ -61,18 +62,23 @@ int main() {
         unsigned tile = (y / 32) * (stride / 128) + x / 128;
         return b.tiled[plane + tile * 4096 + (x % 128) / 16 * 512 + y % 32 * 16 + x % 16];
     };
+    auto sample = [&](unsigned plane, unsigned x, unsigned y) -> uint8_t& {
+        return byte(plane, ten ? 2 * x + 1 : x, y);
+    };
     for (unsigned y = 0; y < height; ++y)
         for (unsigned x = 0; x < width; ++x) {
-            byte(0, x, y) = (x + 3*y) & 255;
-            if (y < height / 2) byte(uv, x, y) = 128;
+            sample(0, x, y) = (x + 3*y) & 255;
+            if (y < height / 2) sample(uv, x, y) = 128;
         }
     // One orange 2x2 block beyond both UV tile boundaries, full-range BT.709.
     for (unsigned y = 64; y < 66; ++y)
-        for (unsigned x = 128; x < 130; ++x) byte(0, x, y) = 128;
-    byte(uv, 128, 32) = 64;
-    byte(uv, 129, 32) = 192;
+        for (unsigned x = 128; x < 130; ++x) sample(0, x, y) = 128;
+    sample(uv, 128, 32) = 64;
+    sample(uv, 129, 32) = 192;
+    // A three-quarter step in the low two bits must round up at output.
+    if (ten) byte(0, 0, 0) = 0xc0;
     nv::Params p{};
-    assert(nv::setup(p, width, height, pitch * 4, width, height, stride, uv, 1, true));
+    assert(nv::setup(p, width, height, pitch * 4, width, height, stride, uv, 1, true, format));
     auto* program = i::create(m);
     i::Machine cpu;
     assert(program && cpu.bind(program));
@@ -88,9 +94,14 @@ int main() {
         }
         for (unsigned x = 0; x < pitch; ++x) {
             const bool orange = x / 2 == 64 && y / 2 == 32;
-            const uint32_t gray = x < width ? 0xff000000u | byte(0, x, y) * 0x010101u : 0u;
+            const uint32_t gray = x < width ? 0xff000000u | (sample(0, x, y) + (ten && !x && !y)) * 0x010101u : 0u;
             assert(b.output[y][x] == (orange ? 0xffe56e09u : gray));
         }
     }
     i::destroy(program);
+}
+
+int main() {
+    check(false);
+    check(true);
 }

@@ -6,7 +6,7 @@
 
 namespace video {
 using Format = abi::VideoFormat;
-enum class Codec { H264, Hevc, Av1, Jpeg };
+enum class Codec { H264, Hevc, Av1, Jpeg, Vp9 };
 
 // Synchronous independent AVC pictures. Fill input() directly with tightly
 // packed NV12. Packet bytes remain valid until encode() or close().
@@ -64,6 +64,8 @@ public:
 
     // Submit one complete access unit in decode order. On kErrAgain the
     // input was not consumed. Receive queued output before retrying.
+    // Use abi::Vp9Packet to split VP9 superframes first. A successful
+    // hidden VP9 submission leaves pending() unchanged.
     int submit(const void* data, uint32_t size);
 
     // All output paths select display order. kErrAgain leaves the queue intact.

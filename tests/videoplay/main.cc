@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "avc_input.h"
+#include "abi/vp9.h"
 #include "common/video.h"
 #include "SDL/SDL.h"
 #include "media/demux.h"
@@ -74,15 +75,18 @@ static int play(media::Demuxer& demux, unsigned id, media::VideoDecoder& decoder
 static int hardware(media::Demuxer& demux, unsigned id, long fps, bool overlay) {
     const auto& stream = demux.streams()[id];
     videoplay::AvcInput input;
-    if (stream.codec != media::CodecId::H264 || !input.open(stream.extradata)) {
-        puts("Hardware mode requires H.264 with one active SPS and PPS");
+    const bool vp9 = stream.codec == media::CodecId::Vp9;
+    const char* name = vp9 ? "VP9" : "H.264";
+    abi::Vp9Packet vp9_packet;
+    if (!vp9 && (stream.codec != media::CodecId::H264 || !input.open(stream.extradata))) {
+        puts("Hardware mode requires VP9 or H.264 with one active SPS and PPS");
         return 1;
     }
     static abi::IoRing ring;
     usr::ring_init(ring);
     video::Decoder decoder(ring);
-    if (int rc = decoder.open(video::Codec::H264)) {
-        printf("Hardware H.264 decoder unavailable (%d)\n", rc);
+    if (int rc = decoder.open(vp9 ? video::Codec::Vp9 : video::Codec::H264)) {
+        printf("Hardware %s decoder unavailable (%d)\n", name, rc);
         return 1;
     }
     auto& display = decoder.device();
@@ -109,23 +113,30 @@ static int hardware(media::Demuxer& demux, unsigned id, long fps, bool overlay) 
                     continue;
                 }
                 if (packet.stream_index != id) continue;
-                if (!input.packet(packet.data, access)) {
-                    printf("Invalid AVC sample %d\n", sent);
+                if (vp9 ? !vp9_packet.split(packet.data.data(), packet.data.size()) : !input.packet(packet.data, access)) {
+                    printf("Invalid %s sample %d\n", name, sent);
                     return 1;
                 }
                 ready = true;
             }
             const auto t = now_us();
-            const int rc = decoder.submit(access.data(), access.size());
+            const unsigned pending = decoder.pending();
+            const int rc = vp9 ? decoder.submit(vp9_packet.data(), vp9_packet.size()) :
+                                 decoder.submit(access.data(), access.size());
             submit_us += now_us() - t;
             if (!rc) {
-                ready = false;
-                ++sent;
+                ready = vp9 && vp9_packet.next();
+                if (decoder.pending() != pending) ++sent;
                 continue;
             }
-            if (rc != abi::kErrAgain || !decoder.pending()) {
+            if (rc != abi::kErrAgain || (!vp9 && !decoder.pending())) {
                 printf("Hardware submit %d failed (%d)\n", sent, rc);
                 return 1;
+            }
+            if (!decoder.pending()) {
+                // A hidden VP9 frame can still be executing without queued output.
+                usleep(1000);
+                continue;
             }
         }
         const auto t = now_us();
@@ -140,7 +151,7 @@ static int hardware(media::Demuxer& demux, unsigned id, long fps, bool overlay) 
             printf("Hardware output %d failed (%d)\n", done, output);
             return 1;
         }
-        if (!done) printf("hardware H.264 %ux%u %s\n", frame.width, frame.height, overlay ? "overlay" : flip ? "flip" : "scanout");
+        if (!done) printf("hardware %s %ux%u %s\n", name, frame.width, frame.height, overlay ? "overlay" : flip ? "flip" : "scanout");
         ++done;
         present_us += now_us() - t;
         if (fps) {

@@ -3687,10 +3687,10 @@ $(USER_DIR)/gpu_%.o: private USER_CXXFLAGS += -ffp-contract=off
 $(PIC_DIR)/gpu_%.o: private USER_PIC_CXXFLAGS += -ffp-contract=off
 $(USER_DIR)/gl_shader_interp.o: private USER_CXXFLAGS += -ffp-contract=off
 $(PIC_DIR)/gl_shader_interp.o: private USER_PIC_CXXFLAGS += -ffp-contract=off
-GPU_VIDEO_SRCS := annexb av1 avc_headers convert decode encode framing h264 hevc jpeg mpeg2 mpeg4 nv12 rgb vc1
+GPU_VIDEO_SRCS := annexb av1 avc_headers convert decode encode framing h264 hevc jpeg mpeg2 mpeg4 nv12 rgb vc1 vp9
 GPU_SRV_OBJS += $(patsubst %,$(USER_DIR)/gpu_video_%.o,$(GPU_VIDEO_SRCS))
 
-$(USER_DIR)/gpu_video_%.o: gpu/video/%.cc
+$(USER_DIR)/gpu_video_%.o: gpu/video/%.cc $(wildcard gpu/video/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -4745,6 +4745,8 @@ $(USER_DIR)/fb_gen6_%.o: gpu/drivers/intel-common/%.cc $(GEN6_HDRS)
 # the Gen7 builds include the source of Gen7.5
 $(foreach f,render_state render_compute,$(eval $(USER_DIR)/fb_gen6_$(f)70.o: gpu/drivers/intel-gen6/$(f).cc))
 
+$(USER_DIR)/fb_gen8_video_decode.o: private USER_CXXFLAGS += -Iinclude/c++
+$(USER_DIR)/fb_gen8_video_decode.o: lib/media/video_vp9_tables.h
 $(USER_DIR)/fb_gen8_%.o: gpu/drivers/intel-gen8/%.cc $(GEN8_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -DINTEL_GEN8 -Igpu -Ii2c -c $< -o $@

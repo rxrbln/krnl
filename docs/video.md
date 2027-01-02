@@ -6,7 +6,7 @@ Include `common/video.h`, link `user/common/video.cc`, and pass an initialized I
 `video::Decoder`. The ring must outlive the decoder. Each instance owns
 one DRM file and closes it and its mappings on destruction. Calling
 `open` again closes the previous stream. Use `Codec::H264`, `Codec::Hevc`,
-`Codec::Av1` or `Codec::Jpeg`. The wrapper opts into all native formats
+`Codec::Av1`, `Codec::Vp9` or `Codec::Jpeg`. The wrapper opts into all native formats
 advertised for the requested codec.
 
 The following example decodes one JPEG into a borrowed native frame.
@@ -51,8 +51,8 @@ in microseconds. Only native receive supplies a CPU pixel pointer.
 ## Device protocol
 
 Open `/dev/dri/card0` once per stream. Use `kGetResources` to discover
-`kDrmCapH264`, `kDrmCapHevc`, `kDrmCapAv1` and `kDrmCapJpeg`.
-Check `kDrmCapHevcP010` and `kDrmCapAv1P010` for 10-bit output and
+`kDrmCapH264`, `kDrmCapHevc`, `kDrmCapAv1`, `kDrmCapVp9` and `kDrmCapJpeg`.
+Check `kDrmCapHevcP010`, `kDrmCapVp9P010` and `kDrmCapAv1P010` for 10-bit output and
 `kDrmCapAv1Mono` for 8-bit monochrome. The first accepted submission
 claims a session and selects the codec. Close to release it. Reopen to
 change codec, resolution or native layout. A third concurrent session
@@ -67,10 +67,19 @@ parsing. Reuse the input after the reply.
 * `kAv1Submit` accepts sized low-overhead OBUs containing one shown frame.
   Begin with a sequence header and key frame. Remove IVF headers first.
   Set `kVideoAllowMono` on each submit to accept monochrome AV1 as Y8.
+* `kVp9Submit` accepts one VP9 profile 0 or 10-bit profile 2 coded frame.
+  Start with a key frame and keep the same even dimensions throughout the session. Split
+  demuxed IVF or WebM packets with `abi::Vp9Packet::split()` from
+  `abi/vp9.h`. Submit `data()` and `size()`, then call `next()` after
+  each success. Hidden pictures update the reference map and return
+  a zero `fence_seq`. They leave `pending()` unchanged. A
+  `show_existing_frame` request queues the saved reference without
+  decoding it again. See
+  [Intel VP9 decode](intel-vp9.md) for the hardware checks.
 * `kJpegSubmit` accepts one complete baseline JPEG from SOI through EOI.
   Use `abi::jpeg_size` to split concatenated MJPEG frames.
 
-Set `kVideoAllowP010` on each HEVC or AV1 submit if the client accepts
+Set `kVideoAllowP010` on each HEVC, VP9 or AV1 submit if the client accepts
 10-bit input. Without that opt-in, 10-bit streams return `kErrNotImpl`.
 The bitstream determines the output format. The flag leaves 8-bit 4:2:0 output in NV12.
 
@@ -100,7 +109,7 @@ The chroma plane starts at `pitch * height` in packed readback.
 * For **display order**, call `kVideoReceive` with `handle=0`. The server
   selects the lowest picture order count before the next IDR. It keeps
   the signalled reorder depth buffered until a new IDR or end of stream.
-  At EOF set `kVideoDrain` on each receive until all submitted pictures
+  At EOF set `kVideoDrain` on each receive until all queued pictures
   have been delivered.
 * For **decode order**, pass the oldest pending `fence_seq` as `handle`
   and omit `kVideoDrain`. Use one ordering policy throughout the stream.
@@ -173,6 +182,7 @@ h264dec j444.jpg --display
 h264dec mono.ivf decoded.gray
 h264dec main.hevc --display
 h264dec main.ivf --display
+h264dec vp9.ivf vp9.nv12
 h264dec yuv420p10le.hevc decoded.p010
 h264dec yuv420p10le.ivf --display
 h264dec pyramid.h264 --display
@@ -188,7 +198,7 @@ reads back the display-sized shader output for testing. The last two
 commands measure delivery to memory and decode with output discarded.
 The sample loads clips smaller than 16 MiB before timing and expects
 four-byte start codes on AVC and HEVC access unit delimiters. HEVC clips
-must start with an AUD. AV1 clips use IVF. Playback uses nominal VUI
+must start with an AUD. AV1 and VP9 clips use IVF. Playback uses nominal VUI
 timing or the IVF frame rate and defaults to 30 fps without timing. For a longer test generate a clip with
 
 ```sh
