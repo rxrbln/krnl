@@ -406,12 +406,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::set_serve_fstype(serve, "iso9660");
     const int32_t ep_root = usr::ring_call(ring, serve);
 
-    abi::IpcMsg msg;
+    abi::IpcMsg msg{};
+    abi::Sqe reply{};
+    bool has_reply = false;
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
-                                                             static_cast<uint32_t>(ep_root),
-                                                             reinterpret_cast<uintptr_t>(&msg),
-                                                             sizeof(msg), 0, 104));
+        // Submit the reply and next receive together, especially on cache hits.
+        const int32_t r = usr::ipc_reply_and_recv(ring, static_cast<uint32_t>(ep_root), &msg, has_reply ? &reply : nullptr);
+        has_reply = false;
         if (r <= 0) continue;
 
         int32_t reply_status = abi::kErrOk;
@@ -514,9 +515,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             ch->err = 0;
         }
 
-        abi::Sqe reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 105);
+        reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 105);
         stat.put(reply);
         usr::reply_link(reply);
-        usr::ring_call(ring, reply);
+        has_reply = true;
     }
 }
