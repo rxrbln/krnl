@@ -3187,7 +3187,14 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded, 
     }
     if (_state.flags) _state.settle();
     if (hw_vm) _hw_last_g = _g, _hw_last_map_gen = map_gen, _hw_last_valid = true;
-    return any && _cpu.set_regs(_g);
+    if (!any) return false;
+    // Clearing CR0.PE leaves the cached segment descriptors intact until the
+    // guest reloads them. A slice can end before even the first far jump.
+    if (!hw_vm && !(_g.cr0 & kCr0Pe)) {
+        _machine.vm().save_software_regs(_g);
+        return true;
+    }
+    return _cpu.set_regs(_g);
 }
 
 } // namespace vrtl
