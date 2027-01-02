@@ -64,6 +64,11 @@ public:
         if (audio_skip_.pts_us != kNoPts) demuxer_->seek_us(audio_skip_.pts_us);
     }
 
+    std::vector<PacketTime> new_packet_times(MediaType type, size_t known_bytes) const {
+        const int i = demuxer_ ? demuxer_->find_stream(type) : -1;
+        return i < 0 ? std::vector<PacketTime>{} : demuxer_->new_packet_times(static_cast<uint32_t>(i), known_bytes);
+    }
+
     bool is_open() const { return demuxer_ != nullptr; }
     ContainerId container() const { return demuxer_ ? demuxer_->container() : ContainerId::Unknown; }
     int64_t duration_us() const { return demuxer_ ? demuxer_->duration_us() : 0; }

@@ -44,6 +44,10 @@ inline ContainerId detect_container(const uint8_t* data, size_t len) {
     return ContainerId::Unknown;
 }
 
+struct PacketTime {
+    int64_t from_us = 0, to_us = 0;
+};
+
 class Demuxer {
 public:
     virtual ~Demuxer() = default;
@@ -54,6 +58,12 @@ public:
     virtual int64_t duration_us() const = 0;
     virtual bool read_packet(Packet& out) = 0;
     virtual bool seek_us(int64_t pts_us) = 0;
+    // For a file that grows: when the packets of a stream play that are there in whole, but were not in its first
+    // `known_bytes`, in the order of time
+    virtual std::vector<PacketTime> new_packet_times(uint32_t stream, size_t known_bytes) const {
+        (void)stream, (void)known_bytes;
+        return {};
+    }
 
     int find_stream(MediaType type) const {
         const auto& ss = streams();
@@ -107,11 +117,29 @@ public:
         return true;
     }
 
+    std::vector<PacketTime> new_packet_times(uint32_t stream, size_t known_bytes) const override {
+        std::vector<const Entry*> all;
+        for (const Entry& e : index_)
+            if (e.stream_index == stream && e.pts_us != kNoPts && e.offset + e.size <= size_) all.push_back(&e);
+        std::stable_sort(all.begin(), all.end(), [](const Entry* a, const Entry* b) { return a->pts_us < b->pts_us; });
+        static constexpr int64_t kLongestUs = 1000000; // of a packet that does not say how long it is
+        std::vector<PacketTime> out;
+        int64_t last_us = 0;
+        for (size_t i = 0; i < all.size(); ++i) {
+            const int64_t to_next = i + 1 < all.size() ? all[i + 1]->pts_us - all[i]->pts_us : 0;
+            const int64_t us = all[i]->duration_us > 0 ? all[i]->duration_us : to_next > 0 && to_next <= kLongestUs ? to_next : last_us;
+            if (us > 0) last_us = us;
+            if (std::max(all[i]->offset + all[i]->size, all[i]->end) > known_bytes) out.push_back({all[i]->pts_us, all[i]->pts_us + us - std::max<int64_t>(all[i]->trim_us, 0)});
+        }
+        return out;
+    }
+
 protected:
     struct Entry {
         uint32_t stream_index = 0;
         size_t   offset = 0;
         size_t   size = 0;
+        size_t   end = 0; // in the file, of a packet that is in inline_data
         int64_t  pts_us = kNoPts;
         int64_t  dts_us = kNoPts;
         int64_t  duration_us = 0;
@@ -925,6 +953,7 @@ public:
                 en.size = e - p;
                 en.pts_us = en.dts_us = pts_us;
                 en.keyframe = kf;
+                if (streams_[sidx].codec == CodecId::Opus) en.duration_us = opus::packet_samples(data + p, e - p) * 1000000LL / 48000;
                 index_.push_back(std::move(en));
             } else if (p < e) {
                 const uint32_t num_frames = static_cast<uint32_t>(data[p++]) + 1u;
@@ -1237,6 +1266,7 @@ public:
                                 duration_us_ = std::max(duration_us_, en.pts_us);
                             }
                             en.inline_data = ls.cur_pkt;
+                            en.end = body + body_len;
                             index_.push_back(std::move(en));
                         }
                     }

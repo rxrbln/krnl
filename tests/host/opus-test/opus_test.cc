@@ -298,6 +298,15 @@ void test_containers() {
         run(b);
         check(grown == all, name, "opened again with more data");
         check(in_time, name, "time of the packets");
+
+        // New in the whole file, after its first two thirds: what these did not have, without a hole
+        const size_t known = file.size() * 2 / 3;
+        const auto times = b.new_packet_times(media::MediaType::Audio, 0), late = b.new_packet_times(media::MediaType::Audio, known);
+        const auto early = a.is_open() ? a.new_packet_times(media::MediaType::Audio, 0) : std::vector<media::PacketTime>{};
+        bool joined = times.size() == packets.size() && std::abs(times.back().to_us - int64_t(all.size() / 2) * 1000000 / 48000) <= 1000;
+        for (size_t i = 1; i < times.size(); i++) joined &= std::abs(times[i].from_us - times[i - 1].to_us) <= 1000;
+        check(joined, name, "times without a hole");
+        if (a.is_open()) check(!early.empty() && !late.empty() && early.size() + late.size() == times.size(), name, "times of the new packets");
     };
     compare("webm", webm("A_OPUS", head(2, kDelay), packets));
     compare("webm, two packets in a block", webm("A_OPUS", head(2, kDelay), packets, true));
