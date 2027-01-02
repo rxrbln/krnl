@@ -1,4 +1,4 @@
-// AES-128 modes: CMAC (RFC 4493), CCM (RFC 3610) and key wrap (RFC 3394)
+// AES modes: CBC (SP 800-38A), CMAC (RFC 4493), CCM (RFC 3610) and key wrap (RFC 3394)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -14,6 +14,54 @@ inline void xor_block(uint8_t* dst, const uint8_t* a, const uint8_t* b) {
     __builtin_memcpy(y, b, sizeof(y));
     x[0] ^= y[0], x[1] ^= y[1];
     __builtin_memcpy(dst, x, sizeof(x));
+}
+
+// `dst` may be `src`, and `n` counts whole blocks. `iv` becomes the one of what follows.
+inline void aes_cbc_encrypt(uint8_t* dst, const Aes& aes, uint8_t iv[kAesBlock], const uint8_t* src, size_t n) {
+    for (; n; --n, dst += kAesBlock, src += kAesBlock) {
+        xor_block(iv, iv, src);
+        aes.encrypt(iv, iv);
+        __builtin_memcpy(dst, iv, kAesBlock);
+    }
+}
+
+inline void aes_cbc_decrypt(uint8_t* dst, const AesDecrypt& aes, uint8_t iv[kAesBlock], const uint8_t* src, size_t n) {
+    constexpr size_t kMany = 4;
+    uint8_t in[kMany * kAesBlock], b[kMany * kAesBlock];
+    while (n) {
+        const size_t part = n < kMany ? 1 : kMany, len = part * kAesBlock;
+        __builtin_memcpy(in, src, len);
+        if (part == kMany) aes.crypt<kMany>(in, b);
+        else aes.decrypt(in, b);
+        for (size_t i = 0; i < len; i += kAesBlock) xor_block(dst + i, b + i, i ? in + i - kAesBlock : iv);
+        __builtin_memcpy(iv, in + len - kAesBlock, kAesBlock);
+        dst += len, src += len, n -= part;
+    }
+    wipe(b, sizeof(b));
+}
+
+// PKCS #7: `n` bytes become whole blocks, one more if they already are. Returns the length.
+inline size_t aes_cbc_seal(uint8_t* dst, const Aes& aes, uint8_t iv[kAesBlock], const uint8_t* src, size_t n) {
+    const size_t whole = n / kAesBlock, rest = n % kAesBlock;
+    uint8_t last[kAesBlock];
+    __builtin_memset(last, static_cast<int>(kAesBlock - rest), sizeof(last));
+    if (rest) __builtin_memcpy(last, src + whole * kAesBlock, rest);
+    aes_cbc_encrypt(dst, aes, iv, src, whole);
+    aes_cbc_encrypt(dst + whole * kAesBlock, aes, iv, last, 1);
+    wipe(last, sizeof(last));
+    return (whole + 1) * kAesBlock;
+}
+
+// `n` becomes the length without the padding. False, and `dst` erased, when that is not one.
+inline bool aes_cbc_open(uint8_t* dst, const AesDecrypt& aes, uint8_t iv[kAesBlock], const uint8_t* src, size_t& n) {
+    if (!n || n % kAesBlock) return false;
+    aes_cbc_decrypt(dst, aes, iv, src, n / kAesBlock);
+    const uint32_t pad = dst[n - 1];
+    uint32_t wrong = (pad - 1) >> 4; // not 1 to 16
+    for (uint32_t i = 1; i <= kAesBlock; ++i) wrong |= (dst[n - i] ^ pad) & ((i - pad - 1) >> 24);
+    if (wrong) return wipe(dst, n), false;
+    n -= pad;
+    return true;
 }
 
 class CbcMac {
@@ -144,9 +192,9 @@ private:
 };
 
 // `n` counts the 8-byte halves of the plain key, at least two; the wrapped key has one more.
-inline bool aes_key_wrap(uint8_t* dst, const uint8_t kek[16], const uint8_t* src, size_t n) {
+inline bool aes_key_wrap(uint8_t* dst, const uint8_t* kek, const uint8_t* src, size_t n, size_t kek_len = 16) {
     if (n < 2) return false;
-    const Aes128 aes(kek);
+    const Aes aes(kek, kek_len);
     uint8_t b[kAesBlock];
     __builtin_memset(b, 0xA6, 8);
     __builtin_memmove(dst + 8, src, 8 * n);
@@ -163,9 +211,9 @@ inline bool aes_key_wrap(uint8_t* dst, const uint8_t kek[16], const uint8_t* src
 }
 
 // False, and `dst` erased, when the check value is wrong.
-inline bool aes_key_unwrap(uint8_t* dst, const uint8_t kek[16], const uint8_t* src, size_t n) {
+inline bool aes_key_unwrap(uint8_t* dst, const uint8_t* kek, const uint8_t* src, size_t n, size_t kek_len = 16) {
     if (n < 2) return false;
-    const Aes128Decrypt aes(kek);
+    const AesDecrypt aes(kek, kek_len);
     uint8_t b[kAesBlock], check[8];
     __builtin_memset(check, 0xA6, sizeof(check));
     __builtin_memcpy(b, src, 8);

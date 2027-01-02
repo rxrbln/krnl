@@ -11,6 +11,7 @@
 
 #include "crypto/aes_modes.h"
 #include "crypto/argon2.h"
+#include "crypto/gcm.h"
 #include "crypto/hmac.h"
 #include "crypto/md4.h"
 #include "crypto/md5.h"
@@ -247,6 +248,76 @@ void test_key_wrap() {
     CHECK(crypto::aes_key_unwrap(back, kek.b, out, 2) && key.is(back));
     out[0] ^= 1;
     CHECK(!crypto::aes_key_unwrap(back, kek.b, out, 2));
+    const Hex kek32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), key32("00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f"); // 4.6
+    uint8_t out32[40], back32[32];
+    CHECK(crypto::aes_key_wrap(out32, kek32.b, key32.b, 4, 32));
+    CHECK(Hex("28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43bfb988b9b7a02dd21").is(out32));
+    CHECK(crypto::aes_key_unwrap(back32, kek32.b, out32, 4, 32) && key32.is(back32));
+}
+
+// SP 800-38A F.2, and the answers of Chromium's Web Crypto for the padding
+void test_cbc(bool cpu) {
+    const Hex key("2b7e151628aed2a6abf7158809cf4f3c"), iv("000102030405060708090a0b0c0d0e0f"), plain("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+    uint8_t at[16], out[32], count[100], sealed[112];
+    memcpy(at, iv.b, 16);
+    crypto::aes_cbc_encrypt(out, crypto::Aes(key.b, 16, cpu), at, plain.b, 2);
+    CHECK(Hex("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2").is(out));
+    for (size_t i = 0; i < sizeof(count); ++i) count[i] = static_cast<uint8_t>(i);
+    for (size_t len = 16; len <= 32; len += 16) {
+        const crypto::Aes enc(count, len, cpu);
+        const crypto::AesDecrypt dec(count, len, cpu);
+        for (size_t n = 0; n < sizeof(count); ++n) {
+            Hex start("6465666768696a6b6c6d6e6f70717273");
+            size_t size = crypto::aes_cbc_seal(sealed, enc, start.b, count, n);
+            CHECK(size == n / 16 * 16 + 16);
+            if (n == 17) CHECK(Hex(len == 16 ? "c7bb70685ab7beedc87a3ecd1f2ac5c68f09c810929c033f0f6e729c0fedef71" : "1b4dd132a4c840a32931649f08e9c04211b5036510af76b529686e2f13d1fe87").is(sealed));
+            start = Hex("6465666768696a6b6c6d6e6f70717273");
+            CHECK(crypto::aes_cbc_open(sealed, dec, start.b, sealed, size) && size == n && !memcmp(sealed, count, n));
+        }
+        static constexpr uint8_t kNone[] = {0, 2, 17, 255};
+        for (const uint8_t pad : kNone) { // after zeros: none of them is a padding
+            uint8_t block[16]{}, start[16]{};
+            block[15] = pad;
+            crypto::aes_cbc_encrypt(block, enc, start, block, 1);
+            memset(start, 0, 16);
+            size_t size = 16;
+            CHECK(!crypto::aes_cbc_open(block, dec, start, block, size));
+        }
+        size_t odd = 15, none = 0;
+        CHECK(!crypto::aes_cbc_open(sealed, dec, at, sealed, odd) && !crypto::aes_cbc_open(sealed, dec, at, sealed, none));
+    }
+}
+
+// Nonces that are not 12 bytes long, and short tags (answers of Chromium's Web Crypto)
+void test_gcm(bool cpu) {
+    uint8_t count[128], out[36], back[20];
+    for (size_t i = 0; i < sizeof(count); ++i) count[i] = static_cast<uint8_t>(i);
+    const crypto::AesGcm gcm(count, 32, cpu);
+    const struct { size_t nonce; const char* want; } kCases[] = {
+        {1, "be893e404a274260865fb161ffa43a990eafa3530358701e95b50cee29aec151e5628b3b"},
+        {16, "676da2753de14c2f95f6d12259a922bc44a279b24bc8b15e121846a1e10b4b17d79ed73f"},
+        {60, "4ec08c97bd76c0fee9082cd33e43eac4aa8eabb12b92f8dc59f7eae8b67d6ce36de3fba0"},
+        {128, "9ad7e2273524ca5a0c4e2b14b490e7e59de105c303b16cd508fc6561d2e1fb8c9197a9eb"},
+    };
+    for (const auto& c : kCases) {
+        gcm.seal(out, out + 20, count, count, 5, count, 20, c.nonce);
+        CHECK(Hex(c.want).is(out));
+        CHECK(gcm.open(back, out + 20, count, count, 5, out, 20, c.nonce) && !memcmp(back, count, 20));
+        out[20 + 15] ^= 1;
+        CHECK(!gcm.open(back, out + 20, count, count, 5, out, 20, c.nonce) && gcm.open(back, out + 20, count, count, 5, out, 20, c.nonce, 12));
+    }
+}
+
+void test_hkdf() {
+    const Hex key("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), salt("000102030405060708090a0b0c"), info("f0f1f2f3f4f5f6f7f8f9"); // RFC 5869 A.1
+    uint8_t prk[64], out[42];
+#define HKDF(H, want) crypto::hkdf_extract<H>(prk, salt.b, salt.n, key.b, key.n); CHECK(crypto::hkdf_expand<H>(out, 42, prk, info.b, info.n) && Hex(want).is(out))
+    HKDF(crypto::Sha1, "d6000ffb5b50bd3970b260017798fb9c8df9ce2e2c16b6cd709cca07dc3cf9cf26d6c6d750d0aaf5ac94");
+    HKDF(crypto::Sha256, "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    HKDF(crypto::Sha384, "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5");
+    HKDF(crypto::Sha512, "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cb");
+#undef HKDF
+    CHECK(!crypto::hkdf_expand<crypto::Sha256>(nullptr, 255 * 32 + 1, prk, info.b, info.n));
 }
 
 void test_rc4() {
@@ -278,7 +349,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     test_argon2();
     test_aes(false);
     test_xts(false);
-    if (crypto::aes::cpu().encrypt) test_aes(true), test_xts(true);
+    test_cbc(false);
+    test_gcm(false);
+    test_hkdf();
+    if (crypto::aes::cpu().encrypt) test_aes(true), test_xts(true), test_cbc(true), test_gcm(true);
     else printf("test-crypto: no AES instructions, only the software cipher is tested\n");
     test_key_wrap();
     test_rc4();

@@ -1,4 +1,4 @@
-// HMAC (RFC 2104) and PBKDF2 (RFC 8018) over any of the hashes
+// HMAC (RFC 2104), HKDF (RFC 5869) and PBKDF2 (RFC 8018) over any of the hashes
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -47,6 +47,28 @@ private:
 
 template <class H> void hmac(uint8_t out[H::kHash], const void* key, size_t key_len, const void* data, size_t len) {
     Hmac<H>(key, key_len).update(data, len).final(out);
+}
+
+// An empty salt is one of zeros.
+template <class H> void hkdf_extract(uint8_t prk[H::kHash], const void* salt, size_t salt_len, const void* key, size_t key_len) {
+    hmac<H>(prk, salt, salt_len, key, key_len);
+}
+
+// False when more than 255 hashes are wanted.
+template <class H> bool hkdf_expand(uint8_t* out, size_t out_len, const uint8_t prk[H::kHash], const void* info, size_t info_len) {
+    if (out_len > 255 * H::kHash) return false;
+    const Hmac<H> keyed(prk, H::kHash);
+    uint8_t t[H::kHash];
+    for (uint8_t n = 1; out_len; ++n) {
+        Hmac<H> mac(keyed);
+        if (n > 1) mac.update(t, sizeof(t));
+        mac.update(info, info_len).update(&n, 1).final(t);
+        const size_t part = out_len < sizeof(t) ? out_len : sizeof(t);
+        __builtin_memcpy(out, t, part);
+        out += part, out_len -= part;
+    }
+    wipe(t, sizeof(t));
+    return true;
 }
 
 template <class H> void pbkdf2(uint8_t* out, size_t out_len, const void* pass, size_t pass_len, const void* salt, size_t salt_len, uint32_t rounds) {

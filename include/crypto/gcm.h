@@ -26,11 +26,10 @@ public:
     AesGcm& operator=(const AesGcm&) = delete;
 
     // Encrypts `n` bytes from `src` to `dst` (may alias) and writes the 16-byte tag.
-    void seal(uint8_t* dst, uint8_t tag[kGcmTag], const uint8_t nonce[kGcmNonce],
-              const uint8_t* aad, size_t aad_len, const uint8_t* src, size_t n) const {
+    void seal(uint8_t* dst, uint8_t tag[kGcmTag], const uint8_t* nonce,
+              const uint8_t* aad, size_t aad_len, const uint8_t* src, size_t n, size_t nonce_len = kGcmNonce) const {
         uint8_t j0[kAesBlock];
-        __builtin_memcpy(j0, nonce, kGcmNonce);
-        abi::wr_be32(j0 + kGcmNonce, 1u);
+        start(j0, nonce, nonce_len);
 
         uint8_t ctr[kAesBlock];
         __builtin_memcpy(ctr, j0, kAesBlock);
@@ -50,11 +49,11 @@ public:
     }
 
     // Decrypts `n` bytes from `src` to `dst` (may alias) if `tag` matches; wipes `dst` and returns false otherwise.
-    bool open(uint8_t* dst, const uint8_t tag[kGcmTag], const uint8_t nonce[kGcmNonce],
-              const uint8_t* aad, size_t aad_len, const uint8_t* src, size_t n) const {
+    // A tag may be cut to its first `tag_len` bytes.
+    bool open(uint8_t* dst, const uint8_t* tag, const uint8_t* nonce,
+              const uint8_t* aad, size_t aad_len, const uint8_t* src, size_t n, size_t nonce_len = kGcmNonce, size_t tag_len = kGcmTag) const {
         uint8_t j0[kAesBlock];
-        __builtin_memcpy(j0, nonce, kGcmNonce);
-        abi::wr_be32(j0 + kGcmNonce, 1u);
+        start(j0, nonce, nonce_len);
 
         uint8_t s[kAesBlock]{};
         ghash(s, aad, aad_len, src, n);
@@ -62,7 +61,7 @@ public:
         aes_.encrypt(j0, ek0);
         for (size_t i = 0; i < kGcmTag; ++i) expected[i] = s[i] ^ ek0[i];
 
-        const bool ok = equal(expected, tag, kGcmTag);
+        const bool ok = equal(expected, tag, tag_len);
         if (ok) {
             uint8_t ctr[kAesBlock];
             __builtin_memcpy(ctr, j0, kAesBlock);
@@ -81,6 +80,13 @@ public:
     }
 
 private:
+    // The first counter block (SP 800-38D, 7.1)
+    void start(uint8_t j0[kAesBlock], const uint8_t* nonce, size_t len) const {
+        if (len != kGcmNonce) return ghash(j0, nullptr, 0, nonce, len);
+        __builtin_memcpy(j0, nonce, kGcmNonce);
+        abi::wr_be32(j0 + kGcmNonce, 1u);
+    }
+
     static void inc32(uint8_t ctr[kAesBlock]) {
         abi::wr_be32(ctr + 12, abi::rd_be32(ctr + 12) + 1u);
     }
