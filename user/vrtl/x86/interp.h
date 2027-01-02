@@ -103,7 +103,7 @@ private:
     uint64_t linear(Seg seg, uint64_t offset, uint32_t bytes, bool write);
     uint64_t load(uint64_t va, uint32_t bytes);
     void store(uint64_t va, uint32_t bytes, uint64_t v);
-    void flush();
+    void flush(bool unpaged_pe_switch = false);
     void note_large(uint64_t va, uint64_t mask);
     void update_cpl();
     void fill(uint64_t va); // the line of translated code

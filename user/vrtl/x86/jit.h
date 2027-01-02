@@ -319,10 +319,13 @@ public:
         ++_verified_gen, clear_dispatch(), reset_live_regions();
     }
     bool reverify_hw_live();
-    void invalidate_code() {
+    void invalidate_code(bool keep_direct_jobs = false) {
         if (_regions.empty()) return;
         ++_code_gen, ++_verified_gen, ++_counts.invalidations, clear_dispatch(), reset_live_regions();
         for (auto& r : _regions) {
+            // Switching PE with paging off leaves direct RAM mapped. Completed jobs
+            // still need the normal code-byte check before entering the region.
+            if (keep_direct_jobs && r->rejit_pending && (r->shape.direct & 1u)) continue;
             ++r->rejit_gen;
             r->rejit_pending = false;
         }

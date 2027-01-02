@@ -541,9 +541,9 @@ void Interpreter::invlpg(uint64_t va) {
     _jit.invalidate_code_va(va);
 }
 
-void Interpreter::flush() {
+void Interpreter::flush(bool unpaged_pe_switch) {
     flush_tlb();
-    _jit.invalidate_code();
+    _jit.invalidate_code(unpaged_pe_switch && _machine.vm().software());
     _region_changed = true;
 }
 
