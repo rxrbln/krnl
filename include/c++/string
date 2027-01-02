@@ -571,6 +571,8 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     bool ends_with(basic_string_view<_CharT, _Traits> __sv) const noexcept {
         return __size_ >= __sv.size() && _Traits::compare(__data_ + (__size_ - __sv.size()), __sv.data(), __sv.size()) == 0;
     }
+    bool starts_with(_CharT __c) const noexcept { return __size_ && _Traits::eq(__data_[0], __c); }
+    bool ends_with(_CharT __c) const noexcept { return __size_ && _Traits::eq(__data_[__size_ - 1], __c); }
 };
 
 typedef basic_string<char> string;

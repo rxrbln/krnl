@@ -44,6 +44,20 @@ class unordered_set {
     typedef typename __tbl_t::const_iterator iterator;
     typedef typename __tbl_t::const_iterator const_iterator;
 
+    class node_type : public __tbl_t::__handle {
+      public:
+        typedef _Key value_type;
+        typedef _Alloc allocator_type;
+        node_type() = default;
+        node_type(typename __tbl_t::__handle&& __h) noexcept : __tbl_t::__handle(move(__h)) {}
+        _Key& value() const noexcept { return this->__key_ref(); }
+    };
+    struct insert_return_type {
+        iterator position;
+        bool inserted;
+        node_type node;
+    };
+
     unordered_set() = default;
     explicit unordered_set(size_type __nb, const _Hash& __h = _Hash(), const _KeyEq& __eq = _KeyEq())
         : __tbl_(__nb, __h, __eq) {}
@@ -93,6 +107,13 @@ class unordered_set {
 
     iterator erase(const_iterator __pos) noexcept { return __tbl_.erase(__pos); }
     size_type erase(const _Key& __k) noexcept { return __tbl_.erase(__k); }
+
+    node_type extract(const_iterator __pos) noexcept { return __tbl_.__extract(__pos); }
+    node_type extract(const _Key& __k) { return __tbl_.__extract(__tbl_.find(__k)); }
+    insert_return_type insert(node_type&& __n) {
+        const auto __r = __tbl_.__insert_handle(__n);
+        return {__r.first, __r.second, move(__n)};
+    }
 
     iterator find(const _Key& __k) const { return __tbl_.find(__k); }
     bool contains(const _Key& __k) const { return __tbl_.find(__k) != __tbl_.end(); }

@@ -279,6 +279,8 @@ template <class _CharT, class _Traits = char_traits<_CharT>> class basic_string_
         return __size_ >= __v.__size_ &&
                _Traits::compare(__data_ + (__size_ - __v.__size_), __v.__data_, __v.__size_) == 0;
     }
+    constexpr bool starts_with(_CharT __c) const noexcept { return __size_ && _Traits::eq(__data_[0], __c); }
+    constexpr bool ends_with(_CharT __c) const noexcept { return __size_ && _Traits::eq(__data_[__size_ - 1], __c); }
 };
 
 typedef basic_string_view<char> string_view;

@@ -246,16 +246,68 @@ template <class _Key, class _Val, class _KeyOfVal, class _Hash, class _KeyEq> cl
         return {const_iterator(__r.first), const_iterator(__r.second)};
     }
 
+    // An entry outside of any container
+    class __handle {
+        friend class __hash_table;
+        __node* __n_ = nullptr;
+        explicit __handle(__node* __n) noexcept : __n_(__n) {}
+
+      protected:
+        _Key& __key_ref() const noexcept { return const_cast<_Key&>(__key(__n_)); }
+        _Val& __val_ref() const noexcept { return __n_->__val; }
+
+      public:
+        constexpr __handle() noexcept = default;
+        __handle(__handle&& __o) noexcept : __n_(__o.__n_) { __o.__n_ = nullptr; }
+        __handle& operator=(__handle&& __o) noexcept {
+            __node* const __n = __o.__n_;
+            __o.__n_ = nullptr;
+            delete __n_;
+            __n_ = __n;
+            return *this;
+        }
+        ~__handle() { delete __n_; }
+        _KRNL_NODISCARD bool empty() const noexcept { return !__n_; }
+        explicit operator bool() const noexcept { return __n_; }
+        void swap(__handle& __o) noexcept {
+            __node* const __n = __n_;
+            __n_ = __o.__n_;
+            __o.__n_ = __n;
+        }
+    };
+
+    __handle __extract(const_iterator __pos) noexcept {
+        if (!__pos.__ptr) return __handle();
+        __node** __pp = &__buckets_[__pos.__b];
+        while (*__pp != __pos.__ptr) __pp = &(*__pp)->__next;
+        *__pp = __pos.__ptr->__next;
+        --__size_;
+        return __handle(__pos.__ptr);
+    }
+
+    // Its key may be another one by now
+    pair<iterator, bool> __insert_handle(__handle& __h) {
+        if (__h.empty()) return {end(), false};
+        const pair<iterator, bool> __r = __link_unique(__h.__n_);
+        if (__r.second) __h.__n_ = nullptr;
+        return __r;
+    }
+
     template <class... _Args> pair<iterator, bool> __emplace_unique(_Args&&... __args) {
         __node* __n = new __node(0, forward<_Args>(__args)...);
-        const _Key& __k = _KeyOfVal()(__n->__val);
+        const pair<iterator, bool> __r = __link_unique(__n);
+        if (!__r.second) delete __n;
+        return __r;
+    }
+
+    pair<iterator, bool> __link_unique(__node* __n) {
+        const _Key& __k = __key(__n);
         size_t __h = __hash_(__k);
         __n->__hash = __h;
         if (__bucket_count_ > 0) {
             size_t __b = __h % __bucket_count_;
             for (__node* __p = __buckets_[__b]; __p; __p = __p->__next) {
                 if (__p->__hash == __h && __eq_(__key(__p), __k)) {
-                    delete __n;
                     return {iterator(__buckets_, __bucket_count_, __b, __p), false};
                 }
             }

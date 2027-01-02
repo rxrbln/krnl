@@ -41,6 +41,7 @@ static_assert(std::numeric_limits<wchar_t>::min() == (wchar_t(-1) < 0 ? -__WCHAR
 #include <numeric>
 #include <queue>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stack>
 #include <stdexcept>
@@ -210,6 +211,7 @@ void test_string() {
     s.replace(6, 5, "krnl");
     CHECK(s == "hello krnl");
     CHECK(s.starts_with("hello") && s.ends_with("krnl"));
+    CHECK(s.starts_with('h') && !s.starts_with('e') && s.ends_with('l') && !std::string().ends_with('\0') && !std::string_view().starts_with('\0') && std::string_view("5%").ends_with('%'));
 
     std::string_view sv(s);
     CHECK(sv.size() == 10 && sv.substr(6) == "krnl");
@@ -441,6 +443,19 @@ void test_newer_members() {
     static_assert(std::popcount(0xf0f0ull) == 8 && std::has_single_bit(64u) && !std::has_single_bit(0u) && !std::has_single_bit(6u));
     static_assert(std::rotl(uint8_t(0x81), 1) == 3 && std::rotr(uint8_t(0x81), 1) == 0xc0 && std::rotl(1u, -1) == 0x80000000u && std::rotr(1u, 33) == 0x80000000u && std::rotl(5u, 32) == 5u);
     static_assert(std::bit_cast<uint32_t>(1.0f) == 0x3f800000 && std::bit_cast<double>(std::bit_cast<uint64_t>(-2.5)) == -2.5 && std::endian::native != std::endian::big);
+    {
+        int raw[] = {1, 2, 3, 4}; std::vector<int> v(raw, raw + 4); const std::vector<int>& cv = v; std::array<int, 3> arr{{7, 8, 9}};
+        std::span all(v); std::span fixed(raw); std::span<const int> ro = all; std::span<const int> rv(cv), ra(arr), none;
+        static_assert(decltype(fixed)::extent == 4 && decltype(all)::extent == std::dynamic_extent && sizeof(fixed) == sizeof(void*) && decltype(fixed.subspan<1>())::extent == 3);
+        static_assert(!std::is_convertible_v<std::span<const int>, std::span<int>> && !std::is_constructible_v<std::span<int>, const std::vector<int>&> && !std::is_constructible_v<std::span<int, 2>, int (&)[4]> && !std::is_constructible_v<std::span<long>, std::vector<int>&>);
+        all[1] = 5; CHECK(ro[1] == 5 && rv.size() == 4 && ra.back() == 9 && none.empty() && ro.subspan(1, 2).front() == 5 && ro.subspan(3).size() == 1 && ro.subspan(4).empty() && ro.first(2).back() == 5 && fixed.last<2>()[0] == 3 && *ro.rbegin() == 4);
+        int sum = 0; for (int i : ro) sum += i; CHECK(sum == 13 && std::as_bytes(ro).size() == 4 * sizeof(int) && std::as_writable_bytes(fixed).data() == reinterpret_cast<std::byte*>(raw));
+        std::unordered_map<int, std::string> m{{1, "one"}, {2, "two"}}; const char* const at = m[1].data();
+        auto node = m.extract(1); CHECK(node && node.key() == 1 && m.size() == 1 && !m.contains(1)); node.key() = 2;
+        auto put = m.insert(std::move(node)); CHECK(!put.inserted && put.position->second == "two" && put.node && !node); put.node.key() = 3;
+        CHECK(m.insert(std::move(put.node)).inserted && m.size() == 2 && m[3] == "one" && m.find(3)->second.data() == at); CHECK(!m.extract(9) && !m.insert(m.extract(9)).inserted);
+        std::unordered_set<std::string> names{"a", "b"}; auto name = names.extract("a"); name.value() = "c"; CHECK(names.insert(std::move(name)).inserted && names.contains("c") && !names.contains("a") && names.size() == 2);
+    }
     const std::string_view views[] = {"a", "bc"}; // strings are made of views, but views do not become strings
     const std::vector<std::string> strings(std::begin(views), std::end(views)); CHECK(strings.size() == 2 && strings[1] == "bc");
     std::bitset<70> b(5); b <<= 66; CHECK(b.count() == 2 && b[66] && b[68]); b >>= 65; CHECK(b == std::bitset<70>(10)); b = ~b; CHECK(b.count() == 68 && !b.all() && b.any()); b.set(); CHECK(b.all()); b <<= 69; CHECK(b.count() == 1 && b.test(69)); CHECK(std::bitset<5>("10110").to_string() == "10110" && std::bitset<5>("10110").to_ulong() == 22); CHECK((std::bitset<4>(3) ^ std::bitset<4>(6)) == std::bitset<4>(5));
