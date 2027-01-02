@@ -248,6 +248,8 @@ public:
         return op(abi::kVmGetRegs, &r) == 0;
     } // of the first vCPU
     bool set_regs(const abi::x86::VmRegs& r);
+    // A software CPU can return a complete register image, including hidden segment state.
+    void save_software_regs(const abi::x86::VmRegs& r) { _soft_regs = r; }
 
     // From any thread, each with its own ring
     int32_t call(abi::IoRing& ring, abi::VmOp op, void* arg, uint64_t aux0, uint64_t aux1 = 0, uint64_t aux2 = 0);

@@ -1127,6 +1127,37 @@ bool test_sb16_dma_id_and_probe() {
     return run_once(false) && run_once(true);
 }
 
+// DOS/4GW can lose its time slice between clearing PE and the far jump.
+// CS and SS still refer to their protected-mode descriptors at this point.
+bool test_real_mode_resume() {
+    for (bool jit : {false, true}) {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(2u << 20)) return false;
+        Machine machine(vm, console, pci);
+        machine.translate(jit);
+        machine.set_cycles(1);
+        abi::x86::VmRegs g{};
+        g.cr0 = 0x11;
+        g.rax = 0x10;
+        g.rflags = 2;
+        g.cs = {0x18, 0x9B, 0xFFFF, 0x124D0};
+        g.ss = {0x20, 0x93, 0xFFFF, 0x10150};
+        g.rip = 0x100;
+        // mov cr0,eax; jmp 2000:0010
+        constexpr uint8_t code[] = {0x0F, 0x22, 0xC0, 0xEA, 0x10, 0, 0, 0x20};
+        memcpy(vm.at(g.cs.base + g.rip, sizeof(code)), code, sizeof(code));
+        auto& interp = machine.cpu(0).interpreter();
+        if (!vm.set_regs(g) || !interp.run(0) || !vm.get_regs(g)) return false;
+        if (g.cr0 != 0x10 || g.rip != 0x103 || g.cs.base != 0x124D0 || g.ss.base != 0x10150) return false;
+        interp.take_executed();
+        if (!interp.run(0) || !vm.get_regs(g)) return false;
+        if (g.cs.selector != 0x2000 || g.cs.base != 0x20000 || g.rip != 0x10 || g.ss.base != 0x10150) return false;
+    }
+    return true;
+}
+
 // Directed regression test for Unreal Mode (flat real mode: SPEEDSYS):
 // enters PM, loads 4 GiB descriptors into DS/ES, returns to real mode, reloads DS/ES=0 (must keep 4 GiB limit),
 // and accesses memory above 1 MiB via 32-bit SIB addressing (mov eax, [esi+ecx*8]) and REP MOVSD.
@@ -3285,6 +3316,7 @@ int main(int argc, char** argv) {
         if (!test_x87_bcd()) printf("x87 FBLD/FBSTP directed: FAILED\n"), ++failed;
         if (!test_sti_shadow()) printf("STI interrupt shadow: FAILED\n"), ++failed;
         if (!test_sb16_dma_id_and_probe()) printf("sb16 DSP 0xE2 / 1-byte DMA probe directed: FAILED\n"), ++failed;
+        if (!test_real_mode_resume()) printf("real-mode resume: FAILED\n"), ++failed;
         if (!test_unreal_mode()) printf("unreal mode directed: FAILED\n"), ++failed;
         if (!test_bios_banner_and_dos_hlt()) printf("bios banner / dos cli+hlt directed: FAILED\n"), ++failed;
         if (!test_sb16_dma_live_and_single_cycle()) printf("sb16 live DMA / single-cycle directed: FAILED\n"), ++failed;
