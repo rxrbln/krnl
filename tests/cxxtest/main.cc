@@ -8,6 +8,7 @@ static_assert(std::numeric_limits<wchar_t>::min() == (wchar_t(-1) < 0 ? -__WCHAR
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <cassert>
 #include <cctype>
@@ -435,6 +436,13 @@ void test_newer_members() {
     uint8_t c = 1; CHECK(fc("255", c) == 3 && c == 255); CHECK(fc("256", c) == 34003); int64_t l; CHECK(fc("-9223372036854775808", l) == 20 && l == INT64_MIN); CHECK(fc("9223372036854775808", l) == 34019); uint64_t q; CHECK(fc("18446744073709551615", q) == 20 && q == UINT64_MAX); CHECK(fc("18446744073709551616", q) == 34020);
     double d = 5; CHECK(fc("1.5e3x", d) == 5 && d == 1500); CHECK(fc("1e", d) == 1 && d == 1); CHECK(fc(".5", d) == 2 && d == .5); CHECK(fc("5.", d) == 2 && d == 5); CHECK(fc("-.e", d) == 22000); CHECK(fc(" 1", d) == 22000); CHECK(fc("+1", d) == 22000); CHECK(fc("0x10", d) == 1 && d == 0); CHECK(fc("1e999", d) == 34005); CHECK(fc("1e-999", d) == 34006); CHECK(fc("-0.0", d) == 4 && d == 0); CHECK(fc("-inf", d) == 4 && d < -1e308); CHECK(fc("nan", d) == 3 && d != d); CHECK(fc("infin", d) == 3);
     d = 0; std::string lng = "0." + std::string(200, '0') + "1e201"; CHECK(fc(lng.c_str(), d) == int(lng.size()) && d == 1); float f = 2; CHECK(fc("1e39", f) == 34004 && f == 2); CHECK(fc("0.1", f) == 3 && f == .1f);
+    static_assert(std::bit_ceil(0u) == 1 && std::bit_ceil(5u) == 8 && std::bit_ceil(size_t(1) << 40) == size_t(1) << 40 && std::bit_floor(5u) == 4 && std::bit_floor(0u) == 0 && std::bit_width(255u) == 8);
+    static_assert(std::countl_zero(uint8_t(1)) == 7 && std::countl_zero(uint64_t(0)) == 64 && std::countr_zero(uint16_t(8)) == 3 && std::countr_zero(0u) == 32 && std::countl_one(uint8_t(0xf0)) == 4 && std::countr_one(7u) == 3);
+    static_assert(std::popcount(0xf0f0ull) == 8 && std::has_single_bit(64u) && !std::has_single_bit(0u) && !std::has_single_bit(6u));
+    static_assert(std::rotl(uint8_t(0x81), 1) == 3 && std::rotr(uint8_t(0x81), 1) == 0xc0 && std::rotl(1u, -1) == 0x80000000u && std::rotr(1u, 33) == 0x80000000u && std::rotl(5u, 32) == 5u);
+    static_assert(std::bit_cast<uint32_t>(1.0f) == 0x3f800000 && std::bit_cast<double>(std::bit_cast<uint64_t>(-2.5)) == -2.5 && std::endian::native != std::endian::big);
+    const std::string_view views[] = {"a", "bc"}; // strings are made of views, but views do not become strings
+    const std::vector<std::string> strings(std::begin(views), std::end(views)); CHECK(strings.size() == 2 && strings[1] == "bc");
     std::bitset<70> b(5); b <<= 66; CHECK(b.count() == 2 && b[66] && b[68]); b >>= 65; CHECK(b == std::bitset<70>(10)); b = ~b; CHECK(b.count() == 68 && !b.all() && b.any()); b.set(); CHECK(b.all()); b <<= 69; CHECK(b.count() == 1 && b.test(69)); CHECK(std::bitset<5>("10110").to_string() == "10110" && std::bitset<5>("10110").to_ulong() == 22); CHECK((std::bitset<4>(3) ^ std::bitset<4>(6)) == std::bitset<4>(5));
 }
 

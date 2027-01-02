@@ -140,7 +140,7 @@ template <class _Tp, class _Alloc = allocator<_Tp>> class vector {
     template <class _InputIt, class = typename enable_if<__detail::__is_input_iterator<_InputIt>::value>::type>
     void assign(_InputIt __first, _InputIt __last) {
         clear();
-        for (; __first != __last; ++__first) push_back(*__first);
+        for (; __first != __last; ++__first) emplace_back(*__first);
     }
 
     void assign(initializer_list<_Tp> __il) { assign(__il.begin(), __il.end()); }
