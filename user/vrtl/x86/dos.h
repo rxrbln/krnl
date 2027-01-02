@@ -156,7 +156,10 @@ public:
     bool takes(uint32_t vector) const override { return _dpmi.takes(vector); }
     uint32_t vm86_run_flags() const override { return _dpmi.vm86_run_flags(); }
     void interrupt(abi::x86::VmRegs& regs, uint32_t vector) override { _dpmi.interrupt(regs, vector); }
-    void fault(abi::x86::VmRegs& regs, uint32_t vector, uint32_t error) override { _dpmi.fault(regs, vector, error); }
+    bool handle_divide_error(abi::x86::VmRegs& regs) override;
+    void fault(abi::x86::VmRegs& regs, uint32_t vector, uint32_t error) override {
+        if (vector != 0 || !handle_divide_error(regs)) _dpmi.fault(regs, vector, error);
+    }
 
     // Memory blocks; allocate() returns 0 and the others an error if they cannot.
     uint16_t allocate(uint32_t paragraphs, uint16_t owner, uint16_t& largest);
@@ -222,6 +225,7 @@ private:
     void rom_call(uint32_t at) override;
     void program_call() override;
     void find_calibration();
+    void calibrate_delay(abi::x86::VmRegs& regs);
     void int21();
     void install_country();
     void national();

@@ -45,6 +45,7 @@ public:
     virtual bool room(Machine& machine) const = 0;      // for such a byte
     virtual uint32_t guest_tsc_khz(uint32_t khz) const { return khz; }
     virtual Mouse* mouse() { return nullptr; }          // its driver for the pointer of the screen
+    virtual bool handle_divide_error(abi::x86::VmRegs&) { return false; }
     // Protected mode in ring 3 (kVmCapUser32), where the CPU leaves all interrupts and exceptions to the firmware
     virtual bool protected_mode() const { return false; }
     virtual bool takes(uint32_t /*vector*/) const { return false; }

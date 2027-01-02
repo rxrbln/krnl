@@ -414,6 +414,7 @@ bool Interpreter::raise_fault(uint32_t vec, bool has_err, uint32_t err) {
 }
 
 bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t ret_ip, bool soft_int) {
+    if (!soft_int && vec == 0 && _machine.firmware() && _machine.firmware()->handle_divide_error(_g)) return true;
     if (_g.efer & kEferLma) {
         if (vec * 16u + 15u > _g.idtr.limit) return false;
         const bool prev_sup = _supervisor;
