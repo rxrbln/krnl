@@ -1,5 +1,5 @@
 // ISO 9660 CD-ROM filesystem server with Rock Ridge support
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/fs_space.h"
@@ -65,12 +65,25 @@ struct Iso9660Fs {
     bool     mounted;
     usr::Vec<char> name, target; // of the last record that decode() read
 
-    // 8-slot 2048-byte logical-block cache inside 16 KiB SHM.
+    // Directory records and partial reads keep their own slots ahead of the file window.
     static constexpr size_t kCacheSlots = 8;
     uint32_t cache_lba[kCacheSlots];
     uint32_t cache_age[kCacheSlots];
     bool     cache_valid[kCacheSlots];
     uint32_t cache_clock;
+
+    static constexpr uint32_t kCacheBytes = kCacheSlots * 2048;
+    uint32_t window_bytes = 0;
+    uint32_t window_lba = 0, window_blocks = 0;
+
+    int32_t read_blocks(uint32_t lba, uint32_t at, uint32_t bytes) {
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, bytes, 0, 300);
+        sq.flags = abi::kSqeFlagShm;
+        sq.aux[0] = shm_id;
+        sq.offset = at;
+        sq.aux[1] = static_cast<uint64_t>(lba) << 11;
+        return link.io(sq, nullptr);
+    }
 
     const uint8_t* read_lba(uint32_t lba) {
         for (size_t i = 0; i < kCacheSlots; ++i) {
@@ -85,15 +98,11 @@ struct Iso9660Fs {
             if (!cache_valid[i]) { victim = i; break; }
             if (cache_age[i] < oldest) { oldest = cache_age[i]; victim = i; }
         }
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd),
-                                    0, 2048u, 0, 300);
-        sq.flags = abi::kSqeFlagShm;
-        sq.aux[0] = shm_id;
-        sq.offset = static_cast<uint32_t>(victim) * 2048u;
-        sq.aux[1] = static_cast<uint64_t>(lba) << 11; // 2048 bytes per ISO block
-        const int32_t r = link.io(sq, nullptr);
+        const uint32_t at = static_cast<uint32_t>(victim) * 2048u;
+        cache_valid[victim] = false;
+        const int32_t r = read_blocks(lba, at, 2048);
         if (r <= 0) return nullptr;
-        if (r < 2048) __builtin_memset(shm_buf + sq.offset + r, 0, static_cast<size_t>(2048 - r)); // the image ends in this block
+        if (r < 2048) __builtin_memset(shm_buf + at + r, 0, static_cast<size_t>(2048 - r)); // the image ends in this block
         cache_valid[victim] = true;
         cache_lba[victim] = lba;
         cache_age[victim] = ++cache_clock;
@@ -306,11 +315,35 @@ struct Iso9660Fs {
     int32_t read_file(const IsoEntry& e, uint64_t offset, char* dst, size_t len) {
         if (offset >= e.data_len) return 0;
         if (len > e.data_len - offset) len = static_cast<size_t>(e.data_len - offset);
+        uint32_t bulk = window_bytes;
         for (size_t done = 0; done < len;) {
             const uint64_t at = offset + done;
+            const uint64_t block = e.extent_lba + at / 2048u;
+            if (block > UINT32_MAX) return done ? static_cast<int32_t>(done) : abi::kErrIo;
+            const uint32_t lba = static_cast<uint32_t>(block);
             const uint32_t from = static_cast<uint32_t>(at % 2048u);
-            const size_t n = len - done < 2048u - from ? len - done : 2048u - from;
-            const uint8_t* const blk = read_lba(e.extent_lba + static_cast<uint32_t>(at / 2048u));
+            const size_t left = len - done;
+            if (lba >= window_lba && lba - window_lba < window_blocks) {
+                const uint32_t off = (lba - window_lba) * 2048 + from;
+                const uint32_t available = window_blocks * 2048 - off;
+                const size_t n = left < available ? left : available;
+                __builtin_memcpy(dst + done, shm_buf + kCacheBytes + off, n);
+                done += n;
+                continue;
+            }
+            if (!from && bulk && left >= 4096) {
+                const uint32_t n = left < bulk ? static_cast<uint32_t>(left) & ~2047u : bulk;
+                window_blocks = 0;
+                if (n / 2048 - 1 <= UINT32_MAX - lba && read_blocks(lba, kCacheBytes, n) == static_cast<int32_t>(n)) {
+                    window_lba = lba;
+                    window_blocks = n / 2048;
+                    continue;
+                }
+                // Recover the readable prefix of a short image one block at a time.
+                bulk = 0;
+            }
+            const size_t n = left < 2048u - from ? left : 2048u - from;
+            const uint8_t* const blk = read_lba(lba);
             if (!blk) return done ? static_cast<int32_t>(done) : static_cast<int32_t>(abi::kErrIo);
             __builtin_memcpy(dst + done, blk + from, n);
             done += n;
@@ -341,13 +374,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
     usr::init_heap(&ring);
 
-    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 16384, 0, 100));
-    char* shm_buf = shm_id > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), 16384)) : nullptr;
-
     static Iso9660Fs fs{};
     fs.ring = &ring;
-    fs.shm_id = static_cast<uint32_t>(shm_id);
-    fs.shm_buf = shm_buf;
+    // Keep the original cache-only path when memory is tight.
+    for (uint32_t extra = usr::kClientShmWindow;; extra = 0) {
+        const uint32_t bytes = Iso9660Fs::kCacheBytes + extra;
+        const int32_t id = usr::shm_create(ring, bytes);
+        if (id > 0) {
+            fs.shm_buf = reinterpret_cast<char*>(usr::shm_map(ring, id, bytes));
+            if (fs.shm_buf) {
+                fs.shm_id = id;
+                fs.window_bytes = extra;
+                break;
+            }
+            usr::shm_unmap(ring, id);
+        }
+        if (!extra) usr::exit(ring, 1);
+    }
 
     // Serves nothing but the volume that mount names.
     const usr::MountArgs args(ring);
