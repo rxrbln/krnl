@@ -3145,6 +3145,9 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded, 
                 }
             }
         }
+        // A JIT retry at the first instruction has executed nothing. Give the
+        // interpreter its turn before charging the block or ending the slice.
+        if (!any && alone) continue;
         if (!continuous) {
             if (_vga_device) left = vga_linger;
             else if (_device) left = left < dev_linger ? dev_linger : left;

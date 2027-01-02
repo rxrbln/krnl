@@ -994,6 +994,36 @@ bool test_x87_bcd() {
            !memcmp(&a.ram[kData + 70], exp_indef, 10);
 }
 
+// A protected-mode mixer reads samples above 1 MiB through ES. If the
+// first load bails out of the JIT, even a one-instruction slice must run it.
+static bool test_jit_first_retry() {
+    Vm vm{};
+    Console console{};
+    PciBus pci{};
+    if (!vm.create_software(2u << 20)) return false;
+    Machine machine(vm, console, pci);
+    machine.set_cycles(1);
+    Interpreter interp(machine, machine.cpu(0), 2);
+    abi::x86::VmRegs g{};
+    g.cr0 = hw::kCr0Pe | hw::kCr0Et;
+    g.rflags = 2;
+    g.cs = {8, 0x9B, 0xFFFF, kCode};
+    g.ss = g.ds = {16, 0x93, 0xFFFF, 0};
+    g.es = {24, 0x93, 0xFFFF, 0x110000};
+    // mov al,es:[si]; inc bx; jmp back
+    constexpr uint8_t code[] = {0x26, 0x8A, 0x04, 0x43, 0xEB, 0xFA};
+    memcpy(vm.at(kCode, sizeof(code)), code, sizeof(code));
+    *vm.at(g.es.base, 1) = 0x5A;
+    for (unsigned i = 0; i < 256; ++i) {
+        if (!vm.set_regs(g) || !interp.run(0)) return false;
+        abi::x86::VmRegs out{};
+        if (!vm.get_regs(out) || (out.rax & 255u) != 0x5A) return false;
+        const auto done = interp.take_executed();
+        if (interp.jit().counts().entered) return done == 1 && out.rip == 3 && out.rbx == 0;
+    }
+    return false;
+}
+
 // Stop at the first interruptible boundary with a device tick pending.
 bool test_sti_shadow() {
     auto check = [](uint8_t next, uint32_t flags, uint32_t length, bool enabled, uint32_t hot) {
@@ -3283,6 +3313,7 @@ int main(int argc, char** argv) {
     }
     {
         if (!test_x87_bcd()) printf("x87 FBLD/FBSTP directed: FAILED\n"), ++failed;
+        if (!test_jit_first_retry()) printf("JIT first instruction retry: FAILED\n"), ++failed;
         if (!test_sti_shadow()) printf("STI interrupt shadow: FAILED\n"), ++failed;
         if (!test_sb16_dma_id_and_probe()) printf("sb16 DSP 0xE2 / 1-byte DMA probe directed: FAILED\n"), ++failed;
         if (!test_unreal_mode()) printf("unreal mode directed: FAILED\n"), ++failed;
