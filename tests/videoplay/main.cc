@@ -2,7 +2,7 @@
 // Copyright (C) 2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "avc_input.h"
+#include "nal_input.h"
 #include "common/video.h"
 #include "SDL/SDL.h"
 #include "media/demux.h"
@@ -73,16 +73,18 @@ static int play(media::Demuxer& demux, unsigned id, media::VideoDecoder& decoder
 
 static int hardware(media::Demuxer& demux, unsigned id, long fps, bool overlay) {
     const auto& stream = demux.streams()[id];
-    videoplay::AvcInput input;
-    if (stream.codec != media::CodecId::H264 || !input.open(stream.extradata)) {
-        puts("Hardware mode requires H.264 with one active SPS and PPS");
+    videoplay::NalInput input;
+    const bool hevc = stream.codec == media::CodecId::Hevc;
+    const char* name = hevc ? "HEVC" : "H.264";
+    if ((!hevc && stream.codec != media::CodecId::H264) || !input.open(stream.extradata, hevc)) {
+        puts("Hardware mode requires HEVC or H.264 with one active SPS and PPS");
         return 1;
     }
     static abi::IoRing ring;
     usr::ring_init(ring);
     video::Decoder decoder(ring);
-    if (int rc = decoder.open(video::Codec::H264)) {
-        printf("Hardware H.264 decoder unavailable (%d)\n", rc);
+    if (int rc = decoder.open(hevc ? video::Codec::Hevc : video::Codec::H264)) {
+        printf("Hardware %s decoder unavailable (%d)\n", name, rc);
         return 1;
     }
     auto& display = decoder.device();
@@ -110,7 +112,7 @@ static int hardware(media::Demuxer& demux, unsigned id, long fps, bool overlay) 
                 }
                 if (packet.stream_index != id) continue;
                 if (!input.packet(packet.data, access)) {
-                    printf("Invalid AVC sample %d\n", sent);
+                    printf("Invalid %s sample %d\n", name, sent);
                     return 1;
                 }
                 ready = true;
@@ -140,7 +142,7 @@ static int hardware(media::Demuxer& demux, unsigned id, long fps, bool overlay) 
             printf("Hardware output %d failed (%d)\n", done, output);
             return 1;
         }
-        if (!done) printf("hardware H.264 %ux%u %s\n", frame.width, frame.height, overlay ? "overlay" : flip ? "flip" : "scanout");
+        if (!done) printf("hardware %s %ux%u %s\n", name, frame.width, frame.height, overlay ? "overlay" : flip ? "flip" : "scanout");
         ++done;
         present_us += now_us() - t;
         if (fps) {

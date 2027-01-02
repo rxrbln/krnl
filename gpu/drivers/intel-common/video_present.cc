@@ -1,4 +1,4 @@
-// Intel Y-tiled NV12 presentation through the compute pipeline
+// Intel Y-tiled NV12/P010 presentation through the compute pipeline
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,10 +7,10 @@
 #include "video_output.h"
 
 namespace fb::INTEL_NS {
-bool video_shader(gpu::shader::Module& m) {
+bool video_shader(gpu::shader::Module& m, gpu::video::Format format) {
     using namespace gpu::shader;
     using gpu::video::nv12::Builder;
-    return Builder{m}.build(gpu::video::Format::NV12, [](Builder& builder, Src x, Src y, Src stride) {
+    return Builder{m}.build(format, [](Builder& builder, Src x, Src y, Src stride) {
         auto mask = [&](Src a, uint32_t bits) { return builder.op(Op::kAnd, a, builder.imm(bits)); };
         const Src tile_row = builder.op(Op::kIMul, mask(y, ~31u), stride);
         const Src column = builder.op(Op::kShl, mask(x, ~15u), builder.imm(5));
@@ -20,17 +20,17 @@ bool video_shader(gpu::shader::Module& m) {
 }
 
 bool video_present(Device& d, HwShader*& cs, bool& reading, uint64_t src, gpu::video::Output out,
-                   const gpu::video::H264& layout, const gpu::video::FrameInfo& h) {
+                   const gpu::video::FrameInfo& layout, const gpu::video::FrameInfo& h) {
     namespace nv = gpu::video::nv12;
     nv::Params params{};
     if (!d.r3d || !d.r3d->ok || !d.rcs || !d.rcs->ok || (out.gpu & 3) ||
         !nv::setup(params, out.width, out.height, out.pitch, h.visible_width, h.visible_height,
-                   intel::avc::pitch(layout), intel::avc::uv_offset(layout), h.matrix, h.full_range)) return false;
+                   intel::avc::pitch(layout), intel::avc::uv_offset(layout), h.matrix, h.full_range, h.native())) return false;
     const gpu::pipe::Mem dst{out.gpu, uint64_t{out.height - 1} * out.pitch + 4 * out.width};
     if (dst.size > UINT32_MAX || !pool_has(d, dst.vram, dst.size)) return false;
     if (!cs) {
         gpu::shader::Module m;
-        if (!video_shader(m) || !gpu::shader::validate(m) || !(cs = shader_create(d, m, {}))) return false;
+        if (!video_shader(m, h.native()) || !gpu::shader::validate(m) || !(cs = shader_create(d, m, {}))) return false;
     }
     if (!before_gpu_write(d, dst) || !scratch_grow(d, kScratchCs, cs->prog.scratch)) return false;
     auto* s = gpu::make<ComputeSetup>();

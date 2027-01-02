@@ -163,42 +163,57 @@ bool hevc_references(Bits& b, const Hevc& previous, Hevc& h, bool intra) {
     return b.ok && (intra || used);
 }
 
-void hevc_weights(Bits& b, unsigned count) {
-    bool luma[15], chroma[15];
-    for (unsigned i = 0; i < count; ++i) luma[i] = b.read();
-    for (unsigned i = 0; i < count; ++i) chroma[i] = b.read();
+// H.265 7.4.7.3, with high_precision_offsets_enabled_flag inferred as 0.
+bool hevc_weights(Bits& b, Hevc::Slice& s, unsigned list, unsigned& total) {
+    const auto count = s.active[list];
+    auto* weights = s.weights[list];
+    for (unsigned i = 0; i < count; ++i) weights[i].luma = b.read();
+    for (unsigned i = 0; i < count; ++i) weights[i].chroma = b.read();
     for (unsigned i = 0; i < count; ++i) {
-        if (luma[i]) {
-            b.se(128);
-            b.se(128);
-        }
-        if (chroma[i]) for (unsigned j = 0; j < 2; ++j) {
-            b.se(128);
-            b.se(512);
+        auto& w = weights[i];
+        total += w.luma + 2 * w.chroma;
+        if (total > 24) return false;
+        for (unsigned j = 0; j < 3; ++j) {
+            if (!(j ? w.chroma : w.luma)) continue;
+            int delta = b.se(128);
+            int offset = b.se(j ? 512 : 128);
+            if (delta > 127 || offset > (j ? 511 : 127)) return false;
+            if (j) {
+                // The implicit unit weight cancels the half-range bias.
+                offset -= (128 * delta) >> s.chroma_denom;
+                offset = offset < -128 ? -128 : offset > 127 ? 127 : offset;
+            }
+            w.delta[j] = delta;
+            w.offset[j] = offset;
         }
     }
+    return b.ok;
 }
 
-bool hevc_inter(Bits& b, const Hevc& h, bool bipred, bool temporal) {
-    unsigned l0 = h.l0, l1 = h.l1;
-    if (b.read()) {
-        l0 = b.ue(14);
-        if (bipred) l1 = b.ue(14);
+bool hevc_inter(Bits& b, Hevc& h) {
+    auto& s = h.slice;
+    const bool bipred = s.type == 0;
+    const bool override = b.read();
+    s.active[0] = 1 + (override ? b.ue(14) : h.l0);
+    if (bipred) {
+        s.active[1] = 1 + (override ? b.ue(14) : h.l1);
+        s.mvd_l1_zero = b.read();
     }
-    if (bipred) b.read(); // mvd_l1_zero_flag
-    if (h.cabac_init) b.read();
-    if (temporal) {
-        unsigned list = (!bipred || b.read()) ? l0 : l1;
-        if (list) b.ue(list); // collocated_ref_idx
+    s.cabac_init = h.cabac_init && b.read();
+    if (s.temporal) {
+        s.from_l0 = !bipred || b.read();
+        unsigned count = s.active[!s.from_l0];
+        if (count > 1) s.collocated = b.ue(count - 1);
     }
     if (bipred ? h.weighted_bipred : h.weighted_pred) {
-        int32_t denom = b.ue(7);
-        int32_t chroma = denom + b.se(7);
+        s.luma_denom = b.ue(7);
+        int chroma = int(s.luma_denom) + b.se(7);
         if (chroma < 0 || chroma > 7) return false;
-        hevc_weights(b, l0 + 1);
-        if (bipred) hevc_weights(b, l1 + 1);
+        s.chroma_denom = chroma;
+        unsigned total = 0;
+        if (!hevc_weights(b, s, 0, total) || (bipred && !hevc_weights(b, s, 1, total))) return false;
     }
-    b.ue(4); // five_minus_max_num_merge_cand
+    s.max_merge = 5 - b.ue(4);
     return b.ok;
 }
 
@@ -207,35 +222,40 @@ bool hevc_slice(Bits& b, const Hevc& previous, Hevc& h, bool idr) {
     if (idr) b.read();
     if (b.ue(63) != h.pps) return false;
     b.read(h.extra_bits);
-    const unsigned type = b.ue(2);
+    auto& s = h.slice;
+    s = {};
+    s.type = b.ue(2);
     h.num_refs = h.slot = h.rps_bits = 0;
     h.poc = 0;
     if (idr) {
-        if (type != 2) return false;
-    } else if (!hevc_references(b, previous, h, type == 2)) return false;
+        if (s.type != 2) return false;
+    } else if (!hevc_references(b, previous, h, s.type == 2)) return false;
     if (h.reference) {
         h.prev_tid0 = h.poc;
         h.refs[h.num_refs++] = {h.poc, h.slot, false};
     }
-    bool temporal = !idr && h.temporal_mvp && b.read();
-    bool sao = h.sao && b.read(2);
-    if (type != 2 && !hevc_inter(b, h, type == 0, temporal)) return false;
-    int qp = 26 + h.qp + b.se(h.ten_bit ? 63 : 51);
-    if (qp < (h.ten_bit ? -12 : 0) || qp > 51) return false;
+    s.temporal = !idr && h.temporal_mvp && b.read();
+    s.sao_luma = h.sao && b.read();
+    s.sao_chroma = h.sao && b.read();
+    if (s.type != 2 && !hevc_inter(b, h)) return false;
+    s.qp = 26 + h.qp + b.se(h.ten_bit ? 63 : 51);
+    if (s.qp < (h.ten_bit ? -12 : 0) || s.qp > 51) return false;
     if (h.chroma_offsets) {
-        int cb = h.cb + b.se(12);
-        int cr = h.cr + b.se(12);
-        if (cb < -12 || cb > 12 || cr < -12 || cr > 12) return false;
+        s.cb = b.se(12);
+        s.cr = b.se(12);
+        if (h.cb + s.cb < -12 || h.cb + s.cb > 12 || h.cr + s.cr < -12 || h.cr + s.cr > 12) return false;
     }
-    bool disabled = h.deblock_disabled;
+    s.disabled = h.deblock_disabled;
+    s.beta = h.beta;
+    s.tc = h.tc;
     if (h.deblock_override && b.read()) {
-        disabled = b.read();
-        if (!disabled) {
-            b.se(6);
-            b.se(6);
+        s.disabled = b.read();
+        if (!s.disabled) {
+            s.beta = b.se(6);
+            s.tc = b.se(6);
         }
     }
-    if (h.loop_filter && (sao || !disabled)) b.read();
+    s.loop_filter = h.loop_filter && (s.sao_luma || s.sao_chroma || !s.disabled) && b.read();
     if (h.wpp) {
         unsigned entries = b.ue((h.height - 1) >> (h.min_cb + h.diff_cb));
         if (entries) {
@@ -245,7 +265,6 @@ bool hevc_slice(Bits& b, const Hevc& previous, Hevc& h, bool idr) {
     }
     // byte_alignment() followed by at least one byte of CABAC data.
     if (!b.read() || b.read((8 - b.consumed % 8) % 8)) return false;
-    b.read(8);
     return b.ok;
 }
 } // namespace
@@ -278,6 +297,8 @@ bool parse_hevc(const Hevc& previous, const uint8_t* data, uint32_t size,
             if (picture || !h.width || sps != pps || (sps && !idr)) return false;
             h.reference = idr || kind == 1;
             if (!hevc_slice(b, previous, h, idr)) return false;
+            if (b.next_byte() == data + end) return false;
+            h.slice.header_bytes = b.next_byte() - (data + pos);
             offset = pos;
             bytes = end - pos;
             picture = true;

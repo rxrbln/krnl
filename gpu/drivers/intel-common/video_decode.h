@@ -1,4 +1,4 @@
-// Intel AVC decode sessions, reordered surface ownership and NV12 output
+// Intel decode sessions, reordered surface ownership and NV12/P010 output
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -36,7 +36,7 @@ struct Stream {
     uint32_t fence = 0;
     bool reading = false; // RCS may still be sampling a decode surface
     unsigned pending = depth;
-    H264 state;
+    FrameInfo state;
 
     // A backend may return immediately with a pending fence or wait in run().
     int32_t retire(Device& d);
@@ -53,42 +53,34 @@ struct Stream {
 struct Video {
     Device* device;
 #ifndef INTEL_XE
-    HwShader* present = nullptr;
+    HwShader* present[2]{}; // NV12 and P010 use different sample widths.
     Encoder encoder;
 #endif
     Decoder decoder;
     Stream streams[Decoder::sessions];
 };
 
-inline void unpack(uint8_t* dst, const uint8_t* src, const H264& h) {
+inline void unpack(uint8_t* dst, const uint8_t* src, const FrameInfo& h) {
     // Y tiles are 128 x 32 bytes in eight 16-byte columns.
     for (unsigned plane = 0; plane < 2; ++plane) {
         const auto* start = src + (plane ? avc::uv_offset(h) : 0);
         for (unsigned y = 0; y < (h.visible_height >> plane); ++y) {
             const auto* row = start + (y & ~31u) * avc::pitch(h) + (y & 31) * 16;
-            for (unsigned x = 0; x < h.visible_width; x += 16) {
-                unsigned left = h.visible_width - x;
+            for (unsigned x = 0; x < h.row_bytes(); x += 16) {
+                unsigned left = h.row_bytes() - x;
                 __builtin_memcpy(dst + x, row + x * 32, left < 16 ? left : 16);
             }
-            dst += h.visible_width;
+            dst += h.row_bytes();
         }
     }
 }
 
-inline int32_t submit(void* opaque, unsigned i, const AccessUnit& pic, const AccessUnit& prev,
-                      const uint8_t* data, uint32_t) {
-    auto& v = *static_cast<Video*>(opaque);
-    auto& d = *v.device;
-    auto& s = v.streams[i / depth];
-    if (pic.codec != Codec::H264) return abi::kErrNotImpl;
-#ifdef INTEL_XE
-    if (!d.vcs || !d.vcs->ok || d.base.hw_lost) return abi::kErrIo;
-#else
-    if (!d.vcs || !d.vcs->ok || d.hw_lost) return abi::kErrIo;
-#endif
-    if (auto rc = s.retire(d)) return rc;
-    const auto& h = pic.avc.state;
-    const unsigned batch = avc::bytes(h);
+template<class Build>
+inline int32_t queue(Device& d, Stream& s, unsigned index, const FrameInfo& h,
+                     uint32_t batch, uint32_t offset, const uint8_t* data, uint32_t size,
+                     bool display, Build build) {
+    if (offset > batch || avc::image(h) > batch - offset || size > max_access_unit)
+        return abi::kErrInval;
     const bool fresh = !s.mem;
     if (fresh && !sysmem_alloc(d, s.mem, batch + 4096)) return abi::kErrNoMem;
     auto fail = [&](int32_t rc) {
@@ -98,10 +90,8 @@ inline int32_t submit(void* opaque, unsigned i, const AccessUnit& pic, const Acc
         }
         return rc;
     };
-    if (s.mem.size < batch + 4096 || s.mem.gtt > UINT32_MAX - batch ||
-        !avc::build(reinterpret_cast<uint32_t*>(s.mem.cpu + batch), 1024, s.mem.gtt, pic.avc, prev.avc.state, data))
-        return fail(abi::kErrNotImpl);
-    const auto* surface = s.mem.cpu + avc::surface(h, h.slot);
+    if (s.mem.size < batch + 4096 || s.mem.gtt > UINT32_MAX - batch) return fail(abi::kErrNotImpl);
+    const auto* surface = s.mem.cpu + offset;
     // Preserve only pictures whose DPB slot is being recycled before receive.
     for (auto& frame : s.frames) {
         if (frame.tiled != surface) continue;
@@ -110,14 +100,44 @@ inline int32_t submit(void* opaque, unsigned i, const AccessUnit& pic, const Acc
         __builtin_memcpy(frame.saved.cpu, frame.tiled, avc::image(h));
         frame.tiled = nullptr;
     }
+    if (!build(reinterpret_cast<uint32_t*>(s.mem.cpu + batch), uint32_t(s.mem.gtt)))
+        return fail(abi::kErrNotImpl);
     auto* input = s.mem.cpu + avc::bitstream;
-    __builtin_memcpy(input, data, pic.size);
-    __builtin_memset(input + pic.size, 0, (-pic.size) & 63);
+    __builtin_memcpy(input, data, size);
+    __builtin_memset(input + size, 0, (-size) & 63);
     wmb();
-    if (!s.run(d, s.mem.gtt + batch, i % depth)) return fail(abi::kErrIo);
-    s.frames[i % depth].tiled = surface;
+    if (!s.run(d, s.mem.gtt + batch, index)) return fail(abi::kErrIo);
+    if (display) s.frames[index].tiled = surface;
     s.state = h;
     return 0;
+}
+
+#ifdef INTEL_GEN8
+int32_t submit_hcp(Device&, Stream&, unsigned, const AccessUnit&, const AccessUnit&, const uint8_t*);
+void enable_hcp(Device&, Decoder&);
+#endif
+
+inline int32_t submit(void* opaque, unsigned i, const AccessUnit& pic, const AccessUnit& prev,
+                      const uint8_t* data, uint32_t) {
+    auto& v = *static_cast<Video*>(opaque);
+    auto& d = *v.device;
+    auto& s = v.streams[i / depth];
+#ifdef INTEL_XE
+    if (!d.vcs || !d.vcs->ok || d.base.hw_lost) return abi::kErrIo;
+#else
+    if (!d.vcs || !d.vcs->ok || d.hw_lost) return abi::kErrIo;
+#endif
+    if (auto rc = s.retire(d)) return rc;
+#ifdef INTEL_GEN8
+    if (pic.codec != Codec::H264) return submit_hcp(d, s, i % depth, pic, prev, data);
+#else
+    if (pic.codec != Codec::H264) return abi::kErrNotImpl;
+#endif
+    const auto& h = pic.avc.state;
+    return queue(d, s, i % depth, h, avc::bytes(h), avc::surface(h, h.slot), data, pic.size, true,
+                 [&](uint32_t* dst, uint32_t base) {
+                     return avc::build(dst, 1024, base, pic.avc, prev.avc.state, data);
+                 });
 }
 
 inline int32_t complete(void* opaque, unsigned i, uint32_t, gpu::video::Output out, const FrameInfo& h) {
@@ -138,7 +158,7 @@ inline int32_t complete(void* opaque, unsigned i, uint32_t, gpu::video::Output o
 #ifdef INTEL_XE
         return abi::kErrNotImpl;
 #else
-        return video_present(d, v.present, s.reading, src, out, s.state, h) ? 0 : abi::kErrIo;
+        return video_present(d, v.present[h.ten_bit], s.reading, src, out, s.state, h) ? 0 : abi::kErrIo;
 #endif
     if (out.gpu == UINT64_MAX) {
         unpack(out.cpu, tiled, s.state);
@@ -190,6 +210,9 @@ bool video_start(Device& d) {
     v->device = &d;
     v->decoder.device = v;
     v->decoder.h264_slots = depth;
+#ifdef INTEL_GEN8
+    enable_hcp(d, v->decoder);
+#endif
     v->decoder.submit = submit;
     v->decoder.complete = complete;
     v->decoder.close = close_stream;

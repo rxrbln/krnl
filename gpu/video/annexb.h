@@ -17,6 +17,9 @@ public:
     uint32_t ue(uint32_t limit);
     int32_t se(uint32_t limit);
     bool trailing() const;
+    // At byte alignment this points past the original header, including
+    // any emulation-prevention bytes skipped when counting RBSP bits.
+    const uint8_t* next_byte() const { return p; }
 };
 
 uint32_t start_code(const uint8_t* data, uint32_t at, uint32_t size);

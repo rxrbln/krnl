@@ -3690,7 +3690,7 @@ $(PIC_DIR)/gl_shader_interp.o: private USER_PIC_CXXFLAGS += -ffp-contract=off
 GPU_VIDEO_SRCS := annexb av1 avc_headers convert decode encode framing h264 hevc jpeg mpeg2 mpeg4 nv12 rgb vc1
 GPU_SRV_OBJS += $(patsubst %,$(USER_DIR)/gpu_video_%.o,$(GPU_VIDEO_SRCS))
 
-$(USER_DIR)/gpu_video_%.o: gpu/video/%.cc
+$(USER_DIR)/gpu_video_%.o: gpu/video/%.cc $(wildcard gpu/video/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
