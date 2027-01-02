@@ -16,6 +16,8 @@ static bool gem_import_rights_valid(int32_t rights) {
 static uint32_t video_caps(const gpu::video::Decoder& d) {
     return (d.jpeg_slots ? abi::kDrmCapJpeg : 0u) |
            (d.av1_slots && d.av1_mono ? abi::kDrmCapAv1Mono : 0u) |
+           (d.vp9_slots && d.vp9_10 ? abi::kDrmCapVp9P010 : 0u) |
+           (d.vp9_slots ? abi::kDrmCapVp9 : 0u) |
            (d.h264_slots ? abi::kDrmCapH264 : 0u) |
            (d.hevc_slots ? abi::kDrmCapHevc : 0u) |
            (d.av1_slots ? abi::kDrmCapAv1 : 0u) |
@@ -899,7 +901,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     const bool submit_video = op == abi::DrmOp::kH264Submit || op == abi::DrmOp::kHevcSubmit ||
                               op == abi::DrmOp::kAv1Submit || op == abi::DrmOp::kJpegSubmit ||
                               op == abi::DrmOp::kMpeg2Submit || op == abi::DrmOp::kMpeg4Submit ||
-                              op == abi::DrmOp::kVc1Submit;
+                              op == abi::DrmOp::kVc1Submit || op == abi::DrmOp::kVp9Submit;
     if (op != abi::DrmOp::kCsSubmit && !query && !submit_video && op != abi::DrmOp::kH264Encode &&
         (op != abi::DrmOp::kVideoReceive || (req.flags & (abi::kVideoXrgb | abi::kVideoDisplay))))
         finish_flip(dev);
@@ -936,7 +938,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         resp.status = file_lost(dev, cctx) ? abi::kErrReset : convert_rgb(dev, cctx, req, resp);
     } else if (submit_video) {
         const uint32_t allowed_flags =
-            op == abi::DrmOp::kHevcSubmit ? abi::kVideoAllowP010 :
+            (op == abi::DrmOp::kHevcSubmit || op == abi::DrmOp::kVp9Submit) ? abi::kVideoAllowP010 :
             op == abi::DrmOp::kAv1Submit ? (abi::kVideoAllowP010 | abi::kVideoAllowMono) : 0u;
         if (!dev->video) resp.status = abi::kErrNotImpl;
         else if (file_lost(dev, cctx)) resp.status = abi::kErrReset;
@@ -947,6 +949,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 op == abi::DrmOp::kJpegSubmit ? gpu::video::Codec::Jpeg :
                 op == abi::DrmOp::kHevcSubmit ? gpu::video::Codec::Hevc :
                 op == abi::DrmOp::kAv1Submit ? gpu::video::Codec::Av1 :
+                op == abi::DrmOp::kVp9Submit ? gpu::video::Codec::Vp9 :
                 op == abi::DrmOp::kMpeg2Submit ? gpu::video::Codec::Mpeg2 :
                 op == abi::DrmOp::kMpeg4Submit ? gpu::video::Codec::Mpeg4 :
                 op == abi::DrmOp::kVc1Submit ? gpu::video::Codec::Vc1 : gpu::video::Codec::H264,

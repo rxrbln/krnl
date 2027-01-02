@@ -20,5 +20,7 @@ ffmpeg -nostdin -y -loglevel error -i "$dir/mono.ivf" -pix_fmt gray -f rawvideo 
 ${CXX:-c++} -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iuser -Igpu \
     -fsanitize=address,undefined -fno-sanitize-recover=all "$tests/jpeg_mono_test.cc" \
     gpu/video/decode.cc gpu/video/annexb.cc gpu/video/h264.cc gpu/video/hevc.cc gpu/video/av1.cc \
-    gpu/video/jpeg.cc gpu/video/framing.cc "$tests/../rdna_av1.cc" "$tests/../rdna_vcn_packets.cc" -o "$dir/jpeg_mono_test"
+    gpu/video/jpeg.cc gpu/video/framing.cc \
+    gpu/video/mpeg2.cc gpu/video/mpeg4.cc gpu/video/vc1.cc gpu/video/vp9.cc \
+    "$tests/../rdna_av1.cc" "$tests/../rdna_vcn_packets.cc" -o "$dir/jpeg_mono_test"
 "$dir/jpeg_mono_test" "$dir/mono.ivf" "$dir/j400.jpg" "$dir/j420.jpg" "$dir/j422.jpg" "$dir/j440.jpg" "$dir/j444.jpg"

@@ -1,7 +1,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-// Play AVC/HEVC, AV1 IVF and concatenated JPEG clips, or save packed native frames for comparison.
+// Play AVC/HEVC, AV1/VP9 IVF and concatenated JPEG clips, or save packed native frames for comparison.
 #include "abi/jpeg.h"
+#include "abi/vp9.h"
 #include "common/video.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -50,16 +51,18 @@ extern "C" int main(int argc, char** argv) {
     fclose(in);
     const bool jpeg = n >= 2 && abi::jpeg::word(data) == 0xffd8;
     const bool ivf = n >= 4 && !memcmp(data, "DKIF", 4);
+    const bool vp9 = ivf && n >= 12 && !memcmp(data + 8, "VP90", 4);
     const bool hevc = n >= 6 && !memcmp(data, "\0\0\0\1\106", 5);
     using video::Codec;
     video::Decoder decoder(ring);
-    if (int rc = decoder.open(jpeg ? Codec::Jpeg : ivf ? Codec::Av1 : hevc ? Codec::Hevc : Codec::H264))
+    if (int rc = decoder.open(jpeg ? Codec::Jpeg : vp9 ? Codec::Vp9 : ivf ? Codec::Av1 :
+                              hevc ? Codec::Hevc : Codec::H264))
         return printf("decoder unavailable %d\n", rc), 1;
     auto& screen = decoder.device();
     uint64_t duration = 33333;
     if (ivf) {
-        if (n <= 44 || le32(data + 4) != (32u << 16) || memcmp(data + 8, "AV01", 4))
-            return puts("invalid AV1 IVF header"), 1;
+        if (n <= 44 || le32(data + 4) != (32u << 16) || (!vp9 && memcmp(data + 8, "AV01", 4)))
+            return puts("invalid IVF header"), 1;
         if (le32(data + 16) && le32(data + 20))
             duration = 1000000ull * le32(data + 20) / le32(data + 16);
     }
@@ -78,6 +81,7 @@ extern "C" int main(int argc, char** argv) {
         }
     }
 
+    abi::Vp9Packet packet;
     video::Frame frame{};
     unsigned sent = 0, done = 0, pos = ivf ? 32 : 0;
     uint64_t start = usr::clock_us(ring), due = start;
@@ -92,8 +96,10 @@ extern "C" int main(int argc, char** argv) {
                 if (n - pos < 12 || le32(data + pos) > n - pos - 12) return puts("short IVF frame"), 1;
                 begin += 12;
                 end = begin + le32(data + pos);
+                if (vp9 && !packet.data() && !packet.split(data + begin, end - begin))
+                    return puts("invalid VP9 packet"), 1;
             } else end = next(data, pos, n, hevc ? 0x46 : 9);
-            int rc = decoder.submit(data + begin, end - begin);
+            int rc = vp9 ? decoder.submit(packet.data(), packet.size()) : decoder.submit(data + begin, end - begin);
             if (rc == abi::kErrAgain) {
                 if (!decoder.pending()) {
                     usr::sleep_ms(ring, 1);
@@ -103,7 +109,7 @@ extern "C" int main(int argc, char** argv) {
                 return printf("submit frame %u failed %d\n", sent, rc), 1;
             } else {
                 ++sent;
-                pos = end;
+                if (!vp9 || !packet.next()) pos = end;
                 continue;
             }
         }

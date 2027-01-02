@@ -49,6 +49,7 @@ enum class DrmOp : uint32_t {
     kMpeg2Submit  = 28, // One MPEG-2 elementary stream picture (with sequence header on key frames).
     kMpeg4Submit  = 29, // One MPEG-4 Part 2 / H.263 VOP access unit (with VOL header on key frames).
     kVc1Submit    = 30, // One VC-1 / WMV9 frame access unit (Advanced Annex E or Simple/Main RCV).
+    kVp9Submit    = 31, // One VP9 coded frame. Zero fence_seq means hidden output.
 };
 
 // kFormatCaps flags of one PipeFmt
@@ -70,10 +71,12 @@ constexpr uint32_t kDrmCap2dAccel    = 1u << 3; // 2D command stream (fill, blit
 constexpr uint32_t kDrmCap3dAccel    = 1u << 4; // 3D command stream (VirGL/Matrox)
 constexpr uint32_t kDrmCapMultiCrtc  = 1u << 5; // Multiple display CRTCs via kModeGetCrtcs and DrmReq::target
 constexpr uint32_t kDrmCapCsPrevious = 1u << 6; // kCsSubmitPrevious returns the preceding CS status
+constexpr uint32_t kDrmCapVp9        = 1u << 7; // 8-bit 4:2:0, profile 0.
 constexpr uint32_t kDrmCapPipe       = 1u << 9;  // Programmable pipeline commands (0x0200+), software fallback included
 constexpr uint32_t kDrmCapPipeHw     = 1u << 10; // Programmable pipeline executed by the GPU
 constexpr uint32_t kDrmCapStencil    = 1u << 8; // Hardware 24-bit Z + 8-bit stencil (Matrox G400/G450/G550)
 constexpr uint32_t kDrmCapDepth24    = 1u << 11; // Hardware depth is 24-bit Z + 8-bit stencil only: 16-bit Z draws in software
+constexpr uint32_t kDrmCapVp9P010   = 1u << 12; // 10-bit 4:2:0, profile 2.
 constexpr uint32_t kDrmCapComposite  = 1u << 13; // 2D surfaces (kGemFlag2d), kComposite, kText and converting kBlit2d
 constexpr uint32_t kDrmCapCompositeHw= 1u << 14; // kComposite and kText execute on the GPU
 constexpr uint32_t kDrmCapHwScanout  = 1u << 15; // Can switch the displayed BO instead of copying to a fixed framebuffer

@@ -10,6 +10,7 @@ const FrameInfo& AccessUnit::info() const {
     if (codec == Codec::Mpeg2) return mpeg2;
     if (codec == Codec::Mpeg4) return mpeg4;
     if (codec == Codec::Vc1) return vc1;
+    if (codec == Codec::Vp9) return vp9;
     return avc.state;
 }
 
@@ -34,6 +35,12 @@ bool AccessUnit::read(Codec format, const AccessUnit& prev, const uint8_t* data,
     case Codec::Av1:
         av1 = {};
         return parse_av1(prev.av1, data, bytes, av1, offset, size, idr);
+    case Codec::Vp9:
+        if (!parse_vp9(prev.vp9, data, bytes, vp9)) return false;
+        offset = 0;
+        size = bytes;
+        idr = vp9.key_frame;
+        return true;
     case Codec::Jpeg:
         jpeg = {};
         offset = 0;
@@ -74,7 +81,8 @@ void Decoder::release(const void* client) {
 
 int32_t Decoder::decode(const void* client, const uint8_t* input, uint32_t bytes, Result& result,
                         Codec codec, bool allow_p010, bool allow_mono) {
-    unsigned slots = codec == Codec::Jpeg ? jpeg_slots : codec == Codec::Av1 ? av1_slots :
+    unsigned slots = codec == Codec::Vp9 ? vp9_slots :
+                     codec == Codec::Jpeg ? jpeg_slots : codec == Codec::Av1 ? av1_slots :
                      codec == Codec::Hevc ? hevc_slots : codec == Codec::Mpeg2 ? mpeg2_slots :
                      codec == Codec::Mpeg4 ? mpeg4_slots : codec == Codec::Vc1 ? vc1_slots : h264_slots;
     if (!slots || slots > Session::capacity) return abi::kErrNotImpl;
@@ -93,7 +101,9 @@ int32_t Decoder::decode(const void* client, const uint8_t* input, uint32_t bytes
         pic.offset > bytes || pic.size > bytes - pic.offset || !pic.valid(s.previous)) return abi::kErrInval;
     const auto& prev = s.previous.info();
     const auto& h = pic.info();
-    if (h.ten_bit && (!allow_p010 || !(codec == Codec::Hevc ? hevc10 : av1_10))) return abi::kErrNotImpl;
+    const bool supports_p010 = codec == Codec::Hevc ? hevc10 : codec == Codec::Vp9 ? vp9_10 :
+                               codec == Codec::Av1 && av1_10;
+    if (h.ten_bit && (!allow_p010 || !supports_p010)) return abi::kErrNotImpl;
     if (codec == Codec::Av1 && h.format == Format::Y8 && (!av1_mono || !allow_mono))
         return abi::kErrNotImpl;
     if (prev.width && (prev.width != h.width || prev.height != h.height || prev.native() != h.native() ||
@@ -108,14 +118,18 @@ int32_t Decoder::decode(const void* client, const uint8_t* input, uint32_t bytes
     const unsigned slot = (stream - streams) * Session::capacity + index;
     int32_t rc = submit(device, slot, pic, s.previous, snapshot.data() + pic.offset, seq);
     if (rc) return rc;
-    s.frames[index] = {h, seq, pic.idr};
-    s.order[s.count] = index;
+    // A hidden VP9 picture refreshes references without producing output.
+    // Re-showing an existing reference leaves the last decoded state intact.
+    const bool shown = codec != Codec::Vp9 || pic.vp9.show_frame;
+    if (shown) {
+        s.frames[index] = {h, seq, pic.idr};
+        s.order[s.count++] = index;
+    }
     s.owner = client;
     s.sequence = seq;
-    ++s.count;
     s.slots = slots;
-    s.previous = pic;
-    result = {h, seq, slots, 0};
+    if (codec != Codec::Vp9 || !pic.vp9.show_existing) s.previous = pic;
+    result = {h, shown ? seq : 0, slots, 0};
     return 0;
 }
 

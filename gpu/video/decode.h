@@ -10,6 +10,7 @@
 #include "video/mpeg2.h"
 #include "video/mpeg4.h"
 #include "video/vc1.h"
+#include "video/vp9.h"
 
 namespace gpu::video {
 // The GPU server serializes calls. A file owns both queued frames and the
@@ -21,7 +22,7 @@ struct Output {
     bool display = false; // hardware video plane, never interpreted as an XRGB write
 };
 
-enum class Codec { H264, Hevc, Av1, Jpeg, Mpeg2, Mpeg4, Vc1 };
+enum class Codec { H264, Hevc, Av1, Jpeg, Mpeg2, Mpeg4, Vc1, Vp9 };
 
 struct AccessUnit {
     Codec codec = Codec::H264;
@@ -32,6 +33,7 @@ struct AccessUnit {
     Mpeg2 mpeg2;
     Mpeg4 mpeg4;
     Vc1 vc1;
+    Vp9 vp9;
     uint32_t offset = 0, size = 0;
     bool idr = false;
 
@@ -68,8 +70,8 @@ struct Decoder {
     static constexpr unsigned sessions = 2;
     // The backend supplies queue depths. Zero disables a codec.
     unsigned h264_slots = 0, hevc_slots = 0, av1_slots = 0, jpeg_slots = 0;
-    unsigned mpeg2_slots = 0, mpeg4_slots = 0, vc1_slots = 0;
-    bool hevc10 = false, av1_10 = false, av1_mono = false;
+    unsigned mpeg2_slots = 0, mpeg4_slots = 0, vc1_slots = 0, vp9_slots = 0;
+    bool hevc10 = false, vp9_10 = false, av1_10 = false, av1_mono = false;
     void* device = nullptr;
     int32_t (*submit)(void*, unsigned, const AccessUnit&, const AccessUnit&, const uint8_t*, uint32_t) = nullptr;
     int32_t (*complete)(void*, unsigned, uint32_t, Output, const FrameInfo&) = nullptr;

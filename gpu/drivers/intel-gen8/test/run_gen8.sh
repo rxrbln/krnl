@@ -7,6 +7,10 @@ D=gpu/drivers/intel-gen8 T=$D/test O=objs/gen8-test
 mkdir -p $O
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Iinclude -Igpu \
     -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+    $T/hcp_test.cc -o $O/hcp-test || exit 1
+$O/hcp-test || exit 1
+${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Iinclude -Igpu \
+    -fsanitize=address,undefined -fno-sanitize-recover=undefined \
     $T/avc_packets_test.cc $D/avc_packets.cc gpu/video/annexb.cc gpu/video/h264.cc -o $O/avc-test || exit 1
 $O/avc-test "$@" || exit 1
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Iinclude -Igpu \

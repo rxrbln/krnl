@@ -6,7 +6,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 drv=gpu/drivers/amd-rdna
-decode="gpu/video/decode.cc gpu/video/annexb.cc gpu/video/h264.cc gpu/video/hevc.cc gpu/video/av1.cc gpu/video/jpeg.cc gpu/video/framing.cc"
+decode="gpu/video/decode.cc gpu/video/annexb.cc gpu/video/h264.cc gpu/video/hevc.cc gpu/video/av1.cc gpu/video/jpeg.cc gpu/video/framing.cc \
+    gpu/video/mpeg2.cc gpu/video/mpeg4.cc gpu/video/vc1.cc gpu/video/vp9.cc"
 if [ "$#" -gt 0 ]; then
     dir=$1
     mkdir -p "$dir"

@@ -54,6 +54,11 @@ int Decoder::open(Codec codec) {
     switch (codec) {
     case Codec::H264: cap = abi::kDrmCapH264; op_ = abi::DrmOp::kH264Submit; break;
     case Codec::Jpeg: cap = abi::kDrmCapJpeg; op_ = abi::DrmOp::kJpegSubmit; break;
+    case Codec::Vp9:
+        cap = abi::kDrmCapVp9;
+        op_ = abi::DrmOp::kVp9Submit;
+        if (drm_.caps & abi::kDrmCapVp9P010) flags_ |= abi::kVideoAllowP010;
+        break;
     case Codec::Hevc:
         cap = abi::kDrmCapHevc;
         op_ = abi::DrmOp::kHevcSubmit;
@@ -109,7 +114,7 @@ int Decoder::submit(const void* data, uint32_t size) {
     q.cs_bytes = size;
     abi::DrmResp r{};
     if (int rc = drm_.call_shm(q, r, input_.data, input_.id)) return rc;
-    ++pending_;
+    if (r.fence_seq) ++pending_; // VP9 hidden pictures update references only.
     depth_ = r.handle;
     bytes_ = r.size;
     pitch_ = r.pitch;

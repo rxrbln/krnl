@@ -224,6 +224,7 @@ static int32_t submit(void* opaque, unsigned i, const gpu::video::AccessUnit& pi
     const uint32_t page = d.vcn.page(i);
     switch (pic.codec) {
     case Codec::Jpeg: return abi::kErrInval;
+    case Codec::Vp9:
     case Codec::Mpeg2:
     case Codec::Mpeg4:
     case Codec::Vc1: return abi::kErrNotImpl;
