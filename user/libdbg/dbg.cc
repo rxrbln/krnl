@@ -57,7 +57,18 @@ int32_t Process::set_pc(uint32_t tid, uint64_t value) {
 }
 
 int32_t Process::enter(uint32_t tid, uint64_t function) {
-#if defined(__powerpc64__) || defined(__alpha__)
+#if defined(__hppa__) && defined(__LP64__)
+    // PA-RISC 2.0 ELF64 function pointers address a 32-byte OPD {0, 0, code, gp}.
+    uint64_t opd[4]{};
+    if (read(function, opd, sizeof(opd)) == sizeof(opd) && opd[2] != 0) {
+        usr::Vec<abi::DebugReg> r;
+        if (const int32_t rc = regs(tid, r); rc < 0) return rc;
+        if (const int32_t dp = find_reg(r, "dp"); dp >= 0) {
+            if (const int32_t rc = set_reg(tid, static_cast<uint32_t>(dp), opd[3]); rc < 0) return rc;
+        }
+        function = opd[2];
+    }
+#elif defined(__powerpc64__) || defined(__alpha__)
 #if defined(__alpha__)
     constexpr const char* kEntry = "pv"; // a function finds its GP with it
 #else

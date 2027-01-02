@@ -2109,7 +2109,9 @@ bool ready_call_sp(Task& t, hal::VirtAddr sp) { return fault_user_range(&t, sp -
 
 // The port reads the descriptor of a function that a task starts with: its page may be swapped out.
 void ready_function([[maybe_unused]] Task& t, [[maybe_unused]] hal::VirtAddr function) {
-#if defined(__hppa__) || defined(__ia64__)
+#if defined(__hppa__) && defined(__LP64__)
+    (void)fault_user_range(&t, function & ~hal::VirtAddr{sizeof(hal::Word) - 1u}, 4u * sizeof(hal::Word), false);
+#elif defined(__hppa__) || defined(__ia64__)
     (void)fault_user_range(&t, function & ~hal::VirtAddr{sizeof(hal::Word) - 1u}, 2u * sizeof(hal::Word), false);
 #endif
 }

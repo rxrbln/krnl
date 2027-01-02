@@ -295,6 +295,9 @@ struct Module {
     Module*   deps[kMaxNeeded];
     size_t    dep_count;
     uintptr_t (*descs)[2]; // by symbol and one more, on the CPUs whose function pointers are descriptors
+#if defined(__hppa__) && defined(__LP64__)
+    mutable uintptr_t entry_opd[4]; // 32-byte OPD {0, 0, code, gp} for named_function()
+#endif
 };
 
 static Module g_mods[kMaxMods];
@@ -925,7 +928,7 @@ static int32_t open_library(abi::IoRing& ring, const char* name, const Module* r
     return -1;
 }
 
-#if defined(__hppa__) || defined(__ia64__)
+#if (defined(__hppa__) && !defined(__LP64__)) || defined(__ia64__)
 #define KRNL_DESCRIPTORS 1
 // A function pointer is the address of a descriptor: the code, and the global pointer of its module. HPPA marks it by bit 1.
 static uintptr_t function_pointer(uintptr_t (&desc)[2], uintptr_t code, const Module& m) {
@@ -956,6 +959,22 @@ static const void* function_code(const void* pointer) {
 #endif
         if (own) return reinterpret_cast<const void*>(*reinterpret_cast<const uintptr_t*>(at));
     }
+#elif defined(__hppa__) && defined(__LP64__)
+    const auto at = reinterpret_cast<uintptr_t>(pointer);
+    if ((at & 7u) != 0u) return pointer;
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        const Module& m = g_mods[i];
+        if (!m.active) continue;
+        if (at == reinterpret_cast<uintptr_t>(m.entry_opd)) {
+            return reinterpret_cast<const void*>(m.entry_opd[2]);
+        }
+        if (at >= m.map_lo && at + 4u * sizeof(uintptr_t) <= m.map_hi) {
+            const auto* opd = reinterpret_cast<const uintptr_t*>(at);
+            if (m.pltgot != 0 && opd[3] == m.pltgot && opd[2] >= m.map_lo && opd[2] < m.map_hi) {
+                return reinterpret_cast<const void*>(opd[2]);
+            }
+        }
+    }
 #endif
     return pointer;
 }
@@ -975,6 +994,12 @@ static uintptr_t symbol_pointer(const Module& m, const ElfSym& sym) {
 static uintptr_t named_function(const Module& m, uintptr_t code) {
 #if defined(KRNL_DESCRIPTORS)
     return function_pointer(m.descs[m.symcount], code, m);
+#elif defined(__hppa__) && defined(__LP64__)
+    m.entry_opd[0] = 0;
+    m.entry_opd[1] = 0;
+    m.entry_opd[2] = code;
+    m.entry_opd[3] = m.pltgot;
+    return reinterpret_cast<uintptr_t>(m.entry_opd);
 #else
     (void)m;
     return code;
@@ -1552,6 +1577,64 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             return true;
         }
         case 38u: { // R_ALPHA_TPREL64
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__hppa__) && defined(__LP64__)
+    switch (r_type) {
+        case 80u: // R_PARISC_DIR64
+        case 64u: // R_PARISC_FPTR64
+            return address_reloc(false);
+        case 130u: { // R_PARISC_EPLT: 32-byte OPD overlapping adjacent entries at +16; write ONLY where[2..3]
+            if (!ptr_in_mod(m, where, 4u * sizeof(uintptr_t))) {
+                set_err("EPLT relocation out of module bounds", m.name);
+                return false;
+            }
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            uintptr_t code = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            uintptr_t gp = sm ? sm->pltgot : 0u;
+            if (sym && (sym->st_info & 0xFu) == 2u && sm &&
+                ptr_in_mod(*sm, reinterpret_cast<const void*>(s), 4u * sizeof(uintptr_t))) {
+                const auto* opd = reinterpret_cast<const uintptr_t*>(s);
+                code = opd[2];
+                gp = opd[3];
+            }
+            where[2] = code;
+            where[3] = gp;
+            return true;
+        }
+        case 129u: { // R_PARISC_IPLT: 2-word .plt descriptor { code, gp }
+            if (!ptr_in_mod(m, where, 2u * sizeof(uintptr_t))) {
+                set_err("IPLT relocation out of module bounds", m.name);
+                return false;
+            }
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            uintptr_t code = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            uintptr_t gp = sm ? sm->pltgot : 0u;
+            if (sym && (sym->st_info & 0xFu) == 2u && sm &&
+                ptr_in_mod(*sm, reinterpret_cast<const void*>(s), 4u * sizeof(uintptr_t))) {
+                const auto* opd = reinterpret_cast<const uintptr_t*>(s);
+                code = opd[2];
+                gp = opd[3];
+            }
+            where[0] = code;
+            where[1] = gp;
+            return true;
+        }
+        case 216u: { // R_PARISC_TPREL64
             uintptr_t s = 0;
             const Module* sm = nullptr;
             const ElfSym* sym = nullptr;
@@ -2333,7 +2416,12 @@ static int ld_dladdr(const void* addr, Dl_info* info) {
     for (uint32_t i = 1; i < m.symcount; ++i) {
         const ElfSym* s = &m.symtab[i];
         if (s->st_shndx == kShnUndef || s->st_name == 0) continue;
-        const uintptr_t sva = m.base + static_cast<uintptr_t>(s->st_value);
+        uintptr_t sva = m.base + static_cast<uintptr_t>(s->st_value);
+#if defined(__hppa__) && defined(__LP64__)
+        if ((s->st_info & 0xFu) == 2u && ptr_in_mod(m, reinterpret_cast<const void*>(sva), 4u * sizeof(uintptr_t))) {
+            sva = reinterpret_cast<const uintptr_t*>(sva)[2];
+        }
+#endif
         if (sva > target) continue;
         const bool in_range = (s->st_size > 0) && (target < sva + static_cast<uintptr_t>(s->st_size));
         if (!best ||

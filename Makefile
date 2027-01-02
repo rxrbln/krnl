@@ -365,6 +365,27 @@ else ifeq ($(ARCH),hppa)
   QEMU        := qemu-system-hppa
   QEMUFLAGS   := -machine B160L -nographic -m 256M \
                  -drive file=$(DISK_IMG),if=scsi,format=raw
+else ifeq ($(ARCH),hppa64)
+  PLATFORM      ?= c3700
+  HPPA64_PREFIX ?= $(call find_cross_prefix,$(CURDIR)/objs/hppa64-tc/bin/hppa64-linux-gnu- /srv/t2/build/hppa64-desktop-26.11-desktop-hppa64-linux/TOOLCHAIN/cross/bin/hppa64-t2-linux-gnu- hppa64-linux-gnu-)
+  HPPA64_PREFIX := $(HPPA64_PREFIX)
+  HPPA64_LIBGCC ?= $(shell $(HPPA64_PREFIX)gcc -mdisable-fpregs -print-libgcc-file-name 2>/dev/null)
+  HPPA64_LIBGCC := $(HPPA64_LIBGCC)
+  CXX           := $(HPPA64_PREFIX)g++
+  AS            := $(HPPA64_PREFIX)gcc
+  LD            := $(HPPA64_PREFIX)ld
+  AR            := $(HPPA64_PREFIX)ar
+  OBJCOPY       := $(HPPA64_PREFIX)objcopy
+  BOOT_STRIP    := $(HPPA64_PREFIX)strip
+  TRIPLE        := hppa64-unknown-none-elf
+  USER_TRIPLE   := hppa64-unknown-none-elf
+  ARCHFLAGS       := -mdisable-fpregs -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -mlong-calls -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_LD       := user/user_hppa64.ld
+  QEMU          := qemu-system-hppa
+  QEMUFLAGS     := -machine C3700 -nographic -m 256M \
+                   -drive file=$(DISK_IMG),if=scsi,format=raw
 else ifeq ($(ARCH),m68k)
   PLATFORM    ?= next
   M68K_PREFIX ?= $(call find_cross_prefix,/home/ai/src/m68k/toolchain/bin/m68k-elf- m68k-linux-gnu- m68k-elf-)
@@ -436,7 +457,7 @@ else ifeq ($(ARCH),bfin)
   BFIN_LIBGCC := $(shell $(CXX) $(ARCHFLAGS) -print-libgcc-file-name)
   ADD_LIBGCC   = && printf 'OPEN $@\nADDLIB $(BFIN_LIBGCC)\nSAVE\nEND\n' | $(AR) -M && $(AR) d $@ emutls.o
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, riscv32, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, mipsel, mips, sparc, sparc64, ia64, alpha, hppa, m68k, i860, bfin)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, riscv32, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, mipsel, mips, sparc, sparc64, ia64, alpha, hppa, hppa64, m68k, i860, bfin)
 endif
 
 # Real-time scheduling class and its scheduler tweaks. Real-time is disabled by
@@ -504,8 +525,8 @@ endif
 ifeq ($(ARCH),bfin)
 HAL_DIR     := hal/bfin/$(BFIN_CHIP)
 endif
-# ld.lld starts MIPS programs at __start unless told otherwise
-DYN_ENTRY := $(if $(filter mipsel mips mips64,$(ARCH)),-e _start)
+# ld.lld starts MIPS programs at __start unless told otherwise; hppa64 ld -pie links ET_EXEC at 0x10000 unless relocated above ld.so
+DYN_ENTRY := $(if $(filter mipsel mips mips64,$(ARCH)),-e _start)$(if $(filter hppa64,$(ARCH)),-e _start -Ttext-segment=0x11000000)
 # Parts of a program with different rights cannot share a page
 USER_PAGE := $(if $(filter sparc64 alpha,$(ARCH)),8192,4096)
 ifneq ($(filter alpha:164lx alpha:164sx alpha:eb164,$(ARCH):$(PLATFORM)),)
@@ -663,7 +684,7 @@ USER_PIC_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
-ifneq ($(filter ia64 alpha hppa m68k i860 bfin,$(ARCH)),)
+ifneq ($(filter ia64 alpha hppa hppa64 m68k i860 bfin,$(ARCH)),)
 # GCC cross-compiler does not accept Clang's --target or -fno-c++-static-destructors.
 COMMON_FLAGS      := $(filter-out --target=%,$(COMMON_FLAGS))
 CXXFLAGS          := $(filter-out --target=% -fno-c++-static-destructors,$(CXXFLAGS)) -Wno-error
@@ -722,7 +743,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/sched.o \
 	$(KERN_DIR)/main.o
 
-ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32 mipsel mips,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64 hppa hppa64 m68k riscv32 mipsel mips,$(ARCH)),)
 KERN_OBJS += $(KERN_DIR)/div64.o
 endif
 
@@ -1544,7 +1565,7 @@ $(LIBC_LIB): $(USER_DIR)/libusr_context.o
 
 $(USER_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha hppa m68k i860 bfin,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa hppa64 m68k i860 bfin,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
 
 ifeq ($(ARCH),alpha)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div_alpha.o
@@ -1570,6 +1591,32 @@ $(USER_DIR)/libusr_milli_hppa.o:
 	cd $(USER_DIR)/milli_tmp && $(AR) x $(HPPA_LIBGCC) _divI.o _divU.o _remI.o _remU.o _div_const.o _mulI.o _dyncall.o && $(LD) -r -o ../libusr_milli_hppa.o _divI.o _divU.o _remI.o _remU.o _div_const.o _mulI.o _dyncall.o
 
 $(KERN_DIR)/milli_hppa.o: $(USER_DIR)/libusr_milli_hppa.o
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(USER_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc user/libusr/word_atomic.h include/abi/hppa.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/hppa_atomic.o: user/libusr/hppa_atomic.cc user/libusr/word_atomic.h include/abi/hppa.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -DKRNL_KERNEL -c $< -o $@
+endif
+
+ifeq ($(ARCH),hppa64)
+LIBUSR_OBJS += $(USER_DIR)/libusr_crt0_hppa64.o $(USER_DIR)/libusr_milli_hppa64.o $(USER_DIR)/libusr_hppa_atomic.o
+$(LIBC_LIB): $(USER_DIR)/libusr_crt0_hppa64.o $(USER_DIR)/libusr_milli_hppa64.o $(USER_DIR)/libusr_hppa_atomic.o
+KERN_OBJS += $(KERN_DIR)/milli_hppa64.o $(KERN_DIR)/hppa_atomic.o
+
+$(USER_DIR)/libusr_crt0_hppa64.o: user/libusr/crt0_hppa64.S
+	@mkdir -p $(dir $@)
+	$(AS) $(USER_AFLAGS) -c $< -o $@
+
+$(USER_DIR)/libusr_milli_hppa64.o:
+	@mkdir -p $(dir $@) $(USER_DIR)/milli_tmp
+	cd $(USER_DIR)/milli_tmp && $(AR) x $(HPPA64_LIBGCC) _divI.o _divU.o _remI.o _remU.o _div_const.o _mulI.o && $(LD) -r -o ../libusr_milli_hppa64.o _divI.o _divU.o _remI.o _remU.o _div_const.o _mulI.o
+
+$(KERN_DIR)/milli_hppa64.o: $(USER_DIR)/libusr_milli_hppa64.o
 	@mkdir -p $(dir $@)
 	cp $< $@
 
@@ -1624,7 +1671,7 @@ $(KERN_DIR)/i860_atomic.o: user/libusr/i860_atomic.cc
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 endif
 
-ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32 mipsel mips,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64 hppa hppa64 m68k riscv32 mipsel mips,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
 $(LIBC_LIB): $(USER_DIR)/libusr_div64.o
 
@@ -1665,6 +1712,12 @@ LIBC_PIC_OBJS += $(USER_DIR)/libusr_div_alpha.o
 endif
 ifeq ($(ARCH),hppa)
 LIBC_PIC_OBJS += $(USER_DIR)/libusr_milli_hppa.o $(PIC_DIR)/libusr_hppa_atomic.o
+$(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc user/libusr/word_atomic.h include/abi/hppa.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+endif
+ifeq ($(ARCH),hppa64)
+LIBC_PIC_OBJS += $(USER_DIR)/libusr_milli_hppa64.o $(PIC_DIR)/libusr_hppa_atomic.o
 $(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc user/libusr/word_atomic.h include/abi/hppa.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
@@ -2449,9 +2502,9 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 
 $(USER_DIR)/pietest.elf: tests/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld user/user_pie_i860.ld $(USER_LD) $(USER_LIB) $(if $(filter i860,$(ARCH)),$(USER_DIR)/pic/libusr_mem.o)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha hppa hppa64 m68k,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
-	$(LD) -T $(USER_LD) -z max-page-size=$(USER_PAGE) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(USER_PAGE) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa hppa64 m68k,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(USER_LIB)
@@ -2473,6 +2526,9 @@ endif
 ifeq ($(ARCH),hppa)
 LDSO_EXTRA := $(USER_DIR)/libusr_milli_hppa.o $(USER_DIR)/libusr_hppa_atomic.o
 endif
+ifeq ($(ARCH),hppa64)
+LDSO_EXTRA := $(USER_DIR)/libusr_milli_hppa64.o $(USER_DIR)/libusr_hppa_atomic.o
+endif
 ifeq ($(ARCH),m68k)
 LDSO_EXTRA := $(USER_DIR)/libusr_m68k_atomic.o $(USER_DIR)/libusr_m68k_fp.o
 endif
@@ -2482,9 +2538,9 @@ endif
 
 $(USER_DIR)/ld.so.elf: user/ldso/main.cc user/ldso/elf_ver.h user/libc/dlfcn_ext.h include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld user/user_pie_i860.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha hppa hppa64 m68k,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
-	$(LD) -T $(USER_LD) -z max-page-size=$(USER_PAGE) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(USER_PAGE) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa hppa64 m68k,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(USER_LIB)
@@ -2506,7 +2562,7 @@ $(USER_DIR)/ext2_kpkg.elf: user/pkg/main.cc user/pkg/kpkg_core.h include/crypto/
 PIC_DIR := $(USER_DIR)/pic
 LIBC_PIC_SRCS := libc fltconv stdlib_ext math math_c99 fenv softquad scanf posix_ext calendar socket posix_std pthread
 LIBC_PIC_OBJS := $(patsubst %,$(PIC_DIR)/libc_%.o,$(LIBC_PIC_SRCS)) $(PIC_DIR)/libusr_alloc.o $(PIC_DIR)/libusr_context.o
-ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32 mipsel mips,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64 hppa hppa64 m68k riscv32 mipsel mips,$(ARCH)),)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_div64.o
 endif
 ifeq ($(ARCH),arm)
@@ -2520,6 +2576,12 @@ LIBC_PIC_OBJS += $(USER_DIR)/libusr_div_alpha.o
 endif
 ifeq ($(ARCH),hppa)
 LIBC_PIC_OBJS += $(USER_DIR)/libusr_milli_hppa.o $(PIC_DIR)/libusr_hppa_atomic.o
+$(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc user/libusr/word_atomic.h include/abi/hppa.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+endif
+ifeq ($(ARCH),hppa64)
+LIBC_PIC_OBJS += $(USER_DIR)/libusr_milli_hppa64.o $(PIC_DIR)/libusr_hppa_atomic.o
 $(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc user/libusr/word_atomic.h include/abi/hppa.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
@@ -2570,7 +2632,7 @@ $(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/s
 
 $(PIC_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha hppa m68k i860 bfin,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa hppa64 m68k i860 bfin,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 	@mkdir -p $(dir $@)
@@ -2639,7 +2701,7 @@ $(GLSL_PIC_OBJS): $(PIC_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/sh
 
 build/$(ARCH)/libGL.so: $(GL_PIC_OBJS) build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
-	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libGL.so -nostdlib -o $@ $(GL_PIC_OBJS) build/$(ARCH)/libc.so
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libGL.so -nostdlib -o $@ $(GL_PIC_OBJS) $(if $(filter hppa64,$(ARCH)),$(USER_DIR)/libusr_milli_hppa64.o) build/$(ARCH)/libc.so
 
 $(PIC_DIR)/sdl.o: user/libsdl/sdl.cc user/common/pcm_stream.h user/common/pcm_position.h include/SDL/SDL.h $(ABI_HDRS) $(LIBC_HDRS)
 	@mkdir -p $(dir $@)
@@ -2651,7 +2713,7 @@ $(PIC_DIR)/sdl_render.o: user/libsdl/sdl_render.cc user/common/drm2d.h include/S
 
 build/$(ARCH)/libSDL.so: $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
-	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libSDL.so -nostdlib -o $@ $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libSDL.so -nostdlib -o $@ $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o $(if $(filter hppa64,$(ARCH)),$(USER_DIR)/libusr_milli_hppa64.o) build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
 
 SNDSYNTH_SRCS := opl3 midi_synth sf2_synth plugin
 SNDSYNTH_HDRS := include/snd/synth_plugin.h $(wildcard snd/synth/*.h) user/common/vec.h user/common/mem.h $(ABI_HDRS) $(LIBC_HDRS)
@@ -2665,7 +2727,7 @@ $(SNDSYNTH_PIC_OBJS): $(PIC_DIR)/sndsynth_%.o: snd/synth/%.cc $(SNDSYNTH_HDRS)
 
 build/$(ARCH)/libsndsynth.so: $(SNDSYNTH_PIC_OBJS) build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
-	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libsndsynth.so -nostdlib -o $@ $(SNDSYNTH_PIC_OBJS) build/$(ARCH)/libc.so
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libsndsynth.so -nostdlib -o $@ $(SNDSYNTH_PIC_OBJS) $(if $(filter hppa64,$(ARCH)),$(USER_DIR)/libusr_milli_hppa64.o) build/$(ARCH)/libc.so
 
 $(SNDSYNTH_OBJS): $(USER_DIR)/sndsynth_%.o: snd/synth/%.cc $(SNDSYNTH_HDRS)
 	@mkdir -p $(dir $@)
@@ -2687,17 +2749,17 @@ endif
 build/$(ARCH)/libfoo.so: tests/dltest/libfoo.cc $(LIBFOO_GD)
 	@mkdir -p $(dir $@) $(PIC_DIR)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $(PIC_DIR)/libfoo.o
-	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libfoo.so -nostdlib -o $@ $(PIC_DIR)/libfoo.o $(LIBFOO_GD)
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libfoo.so -nostdlib -o $@ $(PIC_DIR)/libfoo.o $(LIBFOO_GD) $(if $(filter hppa64,$(ARCH)),$(USER_DIR)/libusr_milli_hppa64.o)
 
 build/$(ARCH)/libbar.so: tests/dltest/libbar.cc
 	@mkdir -p $(dir $@) $(PIC_DIR)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $(PIC_DIR)/libbar.o
-	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libbar.so -nostdlib -o $@ $(PIC_DIR)/libbar.o
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libbar.so -nostdlib -o $@ $(PIC_DIR)/libbar.o $(if $(filter hppa64,$(ARCH)),$(USER_DIR)/libusr_milli_hppa64.o)
 
 $(USER_DIR)/dltest.elf: tests/dltest/main.cc $(PIC_DIR)/crt1.o build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIE_CXXFLAGS) -Iinclude/libc -c tests/dltest/main.cc -o $(PIC_DIR)/dltest.o
-	$(LD) -pie $(DYN_ENTRY) -z now -z max-page-size=$(USER_PAGE) --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o $(if $(filter hppa,$(ARCH)),$(USER_DIR)/libusr_milli_hppa.o) build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
+	$(LD) -pie $(DYN_ENTRY) -z now -z max-page-size=$(USER_PAGE) --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o $(if $(filter hppa,$(ARCH)),$(USER_DIR)/libusr_milli_hppa.o)$(if $(filter hppa64,$(ARCH)),$(USER_DIR)/libusr_milli_hppa64.o) build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 
 $(USER_DIR)/libctest.elf: tests/libctest/main.cc tests/libctest/jump.cc tests/libctest/serve.cc tests/libctest/wide.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

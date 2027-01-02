@@ -237,25 +237,34 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
     if (regs[32] >> 21 & 1u) return {npc}; // annulled itself
     uint32_t w = 0;
     __builtin_memcpy(&w, code, sizeof(w));
-    const auto reg = [&](uint32_t n) { return static_cast<uint32_t>(n ? regs[n] : 0u); };
-    const auto here = static_cast<uint32_t>(pc) + 8u;
+#ifdef __LP64__
+    using Addr = uint64_t;
+#else
+    using Addr = uint32_t;
+#endif
+    const auto reg = [&](uint32_t n) { return static_cast<Addr>(n ? regs[n] : 0u); };
+    const auto here = static_cast<Addr>(pc) + 8u;
     const uint32_t op = w >> 26, x = w >> 16 & 31u, low = (w >> 2 & 1u) << 10 | (w >> 3 & 0x3FFu);
-    const auto far = static_cast<uint32_t>(sign_extend((w & 1u) << 16 | x << 11 | low, 17)) * 4u;
+    const auto far = static_cast<Addr>(sign_extend((w & 1u) << 16 | x << 11 | low, 17)) * 4u;
     const bool annuls = w & 2u;
-    uint32_t to = 0;
+    Addr to = 0;
     if (op == 0x38u || op == 0x39u) { // be, ble
         to = reg(w >> 21 & 31u) + far;
     } else if (op == 0x3Au) {
         const uint32_t kind = w >> 13 & 7u;
-        to = kind == 6u ? reg(w >> 21 & 31u) + (reg(x) << 3) : kind == 2u ? here + (reg(x) << 3) : here + far; // bv, blr, bl
+        if ((kind == 6u || kind == 7u) && (w & (1u << 12))) { // PA 2.0 bve / bve,l
+            to = reg(w >> 21 & 31u);
+        } else {
+            to = kind == 6u ? reg(w >> 21 & 31u) + (reg(x) << 3) : kind == 2u ? here + (reg(x) << 3) : here + far; // bv, blr, bl
+        }
     } else if ((op & 0x34u) == 0x20u || (op & 0x3Cu) == 0x30u) { // compare, add, move or test, and branch
-        const auto near = static_cast<uint32_t>(sign_extend((w & 1u) << 11 | low, 12)) * 4u;
+        const auto near = static_cast<Addr>(sign_extend((w & 1u) << 11 | low, 12)) * 4u;
         if (!annuls) return {npc};
         return {npc, w & 1u ? npc + 4u : here + near}; // annuls when it goes forward, or does not go back
     } else {
         return {npc, npc + 4u};
     }
-    return annuls ? Flow{0, to & ~3u} : Flow{npc};
+    return annuls ? Flow{0, to & ~Addr{3}} : Flow{npc};
 }
 
 #elif defined(__aarch64__)

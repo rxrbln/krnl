@@ -24,6 +24,36 @@ inline uint64_t load_double(const volatile void* p) { return *static_cast<const 
 inline void store_double(volatile void* p, uint64_t v) { *static_cast<volatile uint64_t*>(p) = v; }
 #else
 // Instructions that the kernel starts again when it interrupts them before the last one, the store (abi/hppa.h)
+#ifdef __LP64__
+#define RESTARTED(bytes, code)                                                                                       \
+    "ldil L%%%[mark],%%r29\n\tb,l 1f,%%r31\n\tldo " #bytes "(%%r29),%%r29\n1:\t" code "\n2:\tcopy %%r0,%%r29"
+inline uint32_t word_cas(volatile uint32_t* p, uint32_t is, uint32_t now) {
+    uint32_t seen;
+    asm volatile(RESTARTED(12, "ldw 0(%[p]),%[seen]\n\tcmpb,<>,n %[seen],%[is],2f\n\tstw %[now],0(%[p])")
+                 : [seen] "=&r"(seen)
+                 : [p] "r"(p), [is] "r"(is), [now] "r"(now), [mark] "i"(KRNL_HPPA_RESTART)
+                 : "r29", "r31", "memory");
+    return seen;
+}
+inline uint64_t load_double(const volatile void* p) {
+    const uint64_t v = *static_cast<const volatile uint64_t*>(p);
+    asm volatile("" ::: "memory");
+    return v;
+}
+inline void store_double(volatile void* p, uint64_t v) {
+    asm volatile("" ::: "memory");
+    *static_cast<volatile uint64_t*>(p) = v;
+    asm volatile("" ::: "memory");
+}
+inline uint64_t double_cas(volatile uint64_t* p, uint64_t is, uint64_t now) {
+    uint64_t seen;
+    asm volatile(RESTARTED(12, "ldd 0(%[p]),%[seen]\n\tcmpb,*<>,n %[seen],%[is],2f\n\tstd %[now],0(%[p])")
+                 : [seen] "=&r"(seen)
+                 : [p] "r"(p), [is] "r"(is), [now] "r"(now), [mark] "i"(KRNL_HPPA_RESTART)
+                 : "r29", "r31", "memory");
+    return seen;
+}
+#else
 #define RESTARTED(bytes, code)                                                                                       \
     "ldil L%%%[mark],%%r29\n\tbl 1f,%%r31\n\tldo " #bytes "(%%r29),%%r29\n1:\t" code "\n2:\tcopy %%r0,%%r29"
 inline uint32_t word_cas(volatile uint32_t* p, uint32_t is, uint32_t now) {
@@ -60,6 +90,7 @@ inline uint64_t double_cas(volatile uint64_t* p, uint64_t is, uint64_t now) {
                  : "r29", "r31", "memory");
     return static_cast<uint64_t>(hi) << 32 | lo;
 }
+#endif
 #endif
 
 template <typename T, typename Op>
@@ -139,6 +170,25 @@ uint64_t __muldi3(uint64_t a, uint64_t b) {
     return (static_cast<uint64_t>(hi) << 32) | lo;
 }
 
+#ifdef __LP64__
+unsigned __int128 __multi3(unsigned __int128 a, unsigned __int128 b) {
+    const uint64_t a0 = static_cast<uint64_t>(a);
+    const uint64_t a1 = static_cast<uint64_t>(a >> 64);
+    const uint64_t b0 = static_cast<uint64_t>(b);
+    const uint64_t b1 = static_cast<uint64_t>(b >> 64);
+    const uint64_t al = a0 & 0xFFFFFFFFULL, ah = a0 >> 32;
+    const uint64_t bl = b0 & 0xFFFFFFFFULL, bh = b0 >> 32;
+    const uint64_t p00 = al * bl;
+    const uint64_t p01 = al * bh;
+    const uint64_t p10 = ah * bl;
+    const uint64_t p11 = ah * bh;
+    const uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    const uint64_t lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    const uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32) + a0 * b1 + a1 * b0;
+    return (static_cast<unsigned __int128>(hi) << 64) | lo;
+}
+#endif
+
 int __clzsi2(uint32_t x) {
     if (!x) return 32;
     int n = 0;
@@ -169,6 +219,7 @@ int __ctzdi2(uint64_t x) {
 }
 int __ffssi2(uint32_t x) { return x ? __ctzsi2(x) + 1 : 0; }
 
+#ifndef __LP64__
 uint64_t __ashldi3(uint64_t a, int b) {
     if (b == 0) return a;
     const uint32_t lo = static_cast<uint32_t>(a);
@@ -201,6 +252,7 @@ int64_t __ashrdi3(int64_t a, int b) {
 
 int __cmpdi2(int64_t a, int64_t b) { return a < b ? 0 : (a > b ? 2 : 1); }
 int __ucmpdi2(uint64_t a, uint64_t b) { return a < b ? 0 : (a > b ? 2 : 1); }
+#endif
 
 int __popcountsi2(uint32_t x) {
     x -= (x >> 1) & 0x55555555u;
@@ -211,9 +263,11 @@ int __popcountdi2(uint64_t x) {
     return __popcountsi2(static_cast<uint32_t>(x)) + __popcountsi2(static_cast<uint32_t>(x >> 32));
 }
 
+#ifndef __LP64__
 uintptr_t __canonicalize_funcptr_for_compare(uintptr_t fptr) {
     if (fptr == 0 || fptr == static_cast<uintptr_t>(-1) || (fptr & 2u) == 0u) return fptr;
     return *reinterpret_cast<const uintptr_t*>(fptr & ~3u);
 }
+#endif
 
 } // extern "C"

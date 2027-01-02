@@ -1,0 +1,157 @@
+--- bfd/elf64-hppa.c.orig	2027-01-02 00:51:12.734738306 +0100
++++ bfd/elf64-hppa.c	2027-01-02 00:51:59.856043422 +0100
+@@ -2345,6 +2345,17 @@
+    dlt.  Note that we can have a DLTIND relocation for a local symbol, thus
+    we can not depend on finish_dynamic_symbol to initialize the .dlt.  */
+ 
++static bfd_vma
++elf64_hppa_tpoff (struct bfd_link_info *info, bfd_vma address)
++{
++  struct elf_link_hash_table *htab = elf_hash_table (info);
++
++  if (htab->tls_sec == NULL)
++    return 0;
++  return (address - htab->tls_sec->vma
++	  + align_power ((bfd_vma) 16, htab->tls_sec->alignment_power));
++}
++
+ static bool
+ elf64_hppa_finalize_dlt (struct elf_link_hash_entry *eh, void *data)
+ {
+@@ -2385,6 +2396,8 @@
+ 	    value += eh->root.u.def.section->output_section->vma;
+ 	  else
+ 	    value += eh->root.u.def.section->vma;
++	  if (eh->type == STT_TLS)
++	    value = elf64_hppa_tpoff (info, value);
+ 	}
+       else
+ 	/* We have an undefined function reference.  */
+@@ -2416,15 +2429,24 @@
+ 		   + eh->root.u.def.section->output_section->vma
+ 		   + eh->root.u.def.section->output_offset);
+ 
+-	  if (eh->root.u.def.section->flags & SEC_READONLY)
+-	    baseh = hppa_info->text_hash_entry;
++	  if (eh->type == STT_TLS)
++	    {
++	      struct elf_link_hash_table *htab = elf_hash_table (info);
++	      dynindx = 0;
++	      rel.r_addend = htab->tls_sec ? value - htab->tls_sec->vma : 0;
++	    }
+ 	  else
+-	    baseh = hppa_info->data_hash_entry;
++	    {
++	      if (eh->root.u.def.section->flags & SEC_READONLY)
++		baseh = hppa_info->text_hash_entry;
++	      else
++		baseh = hppa_info->data_hash_entry;
+ 
+-	  sec = baseh->root.u.def.section;
+-	  value2 = sec->output_offset + sec->output_section->vma;
+-	  dynindx = baseh->dynindx;
+-	  rel.r_addend = value - value2;
++	      sec = baseh->root.u.def.section;
++	      value2 = sec->output_offset + sec->output_section->vma;
++	      dynindx = baseh->dynindx;
++	      rel.r_addend = value - value2;
++	    }
+ 	}
+       else
+ 	{
+@@ -2437,7 +2459,9 @@
+ 	 resulting object file.  */
+       rel.r_offset = (hh->dlt_offset + sdlt->output_offset
+ 		      + sdlt->output_section->vma);
+-      if (eh->type == STT_FUNC)
++      if (eh->type == STT_TLS)
++	  rel.r_info = ELF64_R_INFO (dynindx, R_PARISC_TPREL64);
++      else if (eh->type == STT_FUNC)
+ 	  rel.r_info = ELF64_R_INFO (dynindx, R_PARISC_FPTR64);
+       else
+ 	  rel.r_info = ELF64_R_INFO (dynindx, R_PARISC_DIR64);
+@@ -3224,6 +3248,7 @@
+     case R_PARISC_LTOFF_FPTR21L:
+     case R_PARISC_PCREL21L:
+     case R_PARISC_LTOFF_TP21L:
++    case R_PARISC_TPREL21L:
+     case R_PARISC_DPREL21L:
+     case R_PARISC_PLTOFF21L:
+     case R_PARISC_DIR21L:
+@@ -3239,6 +3264,7 @@
+     case R_PARISC_PCREL14F:
+     case R_PARISC_LTOFF_TP14R:
+     case R_PARISC_LTOFF_TP14F:
++    case R_PARISC_TPREL14R:
+     case R_PARISC_DPREL14R:
+     case R_PARISC_DPREL14F:
+     case R_PARISC_PLTOFF14R:
+@@ -3582,6 +3608,14 @@
+ 	break;
+       }
+ 
++    case R_PARISC_TPREL21L:
++    case R_PARISC_TPREL14R:
++      value = elf64_hppa_tpoff (info, value + addend);
++      value = hppa_field_adjust (value, 0,
++				 r_type == R_PARISC_TPREL21L ? e_lrsel : e_rrsel);
++      insn = elf_hppa_relocate_insn (insn, (int) value, r_type);
++      break;
++
+     /* Indirect references to data through the DLT.  */
+     case R_PARISC_DLTIND14R:
+     case R_PARISC_DLTIND14F:
+@@ -3644,18 +3678,43 @@
+ 	      {
+ 		local_dlt_offsets[r_symndx] |= 1;
+ 
+-		if (bfd_link_pic (info))
++		if (ELF_ST_TYPE (sym->st_info) == STT_TLS)
+ 		  {
+-		    if (ELF_ST_TYPE (sym->st_info) == STT_FUNC)
+-		      dynrel_type = R_PARISC_FPTR64;
+-		    else
+-		      dynrel_type = R_PARISC_DIR64;
+-		    need_dlt_reloc = true;
++		    if (bfd_link_pic (info))
++		      {
++			Elf_Internal_Rela trel;
++			bfd_byte *tloc;
++			struct elf_link_hash_table *htab = elf_hash_table (info);
++			trel.r_offset = (dlt_off
++					 + hppa_info->dlt_sec->output_offset
++					 + hppa_info->dlt_sec->output_section->vma);
++			trel.r_info = ELF64_R_INFO (0, R_PARISC_TPREL64);
++			trel.r_addend = (htab->tls_sec
++					 ? value + addend - htab->tls_sec->vma
++					 : 0);
++			tloc = hppa_info->dlt_rel_sec->contents;
++			tloc += hppa_info->dlt_rel_sec->reloc_count++ * sizeof (Elf64_External_Rela);
++			bfd_elf64_swap_reloca_out (info->output_bfd, &trel, tloc);
++		      }
++		    bfd_put_64 (hppa_info->dlt_sec->owner,
++				elf64_hppa_tpoff (info, value + addend),
++				hppa_info->dlt_sec->contents + dlt_off);
++		  }
++		else
++		  {
++		    if (bfd_link_pic (info))
++		      {
++			if (ELF_ST_TYPE (sym->st_info) == STT_FUNC)
++			  dynrel_type = R_PARISC_FPTR64;
++			else
++			  dynrel_type = R_PARISC_DIR64;
++			need_dlt_reloc = true;
++		      }
++
++		    bfd_put_64 (hppa_info->dlt_sec->owner,
++				value + addend,
++				hppa_info->dlt_sec->contents + dlt_off);
+ 		  }
+-
+-		bfd_put_64 (hppa_info->dlt_sec->owner,
+-			    value + addend,
+-			    hppa_info->dlt_sec->contents + dlt_off);
+ 	      }
+ 
+ 	    /* Now do .opd creation if needed.  */

@@ -70,7 +70,16 @@ bool soon(Fn fn) {
     _exit(77);
 }
 uint32_t (*volatile g_answer)() = answer; // the compiler must not know the result
-uintptr_t code(uint32_t (*fn)()) { return reinterpret_cast<uintptr_t>(fn); }
+template <class Fn>
+uintptr_t fn_code(Fn fn) {
+    const auto p = reinterpret_cast<uintptr_t>(fn);
+#if defined(__hppa__) && defined(__LP64__)
+    return reinterpret_cast<const uintptr_t*>(p)[2];
+#else
+    return p;
+#endif
+}
+uintptr_t code(uint32_t (*fn)()) { return fn_code(fn); }
 
 [[noreturn]] void busy(uint32_t i) {
     while (g_shared->go == 0) g_shared->count[i] = g_shared->count[i] + 1;
@@ -588,7 +597,7 @@ void* work_thread(void* arg) {
     while (g_shared->go == 0) g_work(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg)));
     return nullptr;
 }
-uintptr_t work_address() { return reinterpret_cast<uintptr_t>(work); }
+uintptr_t work_address() { return fn_code(work); }
 
 void breakpoints() {
     const pid_t pid = start([] {
@@ -725,9 +734,9 @@ void steps() {
     dbg::Session s(g_ring, static_cast<uint32_t>(pid));
     abi::DebugEvent ev{};
     if (!attach(s, ev)) return;
-    check(s.set_break(reinterpret_cast<uintptr_t>(mixed)) == 0 && s.set_break(code(answer)) == 0 && s.resume() == 0, "start");
+    check(s.set_break(fn_code(mixed)) == 0 && s.set_break(code(answer)) == 0 && s.resume() == 0, "start");
     g_shared->go = 1;
-    if (!check(s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc == reinterpret_cast<uintptr_t>(mixed), "hit", ev.kind)) return;
+    if (!check(s.next(ev, 3000) == 0 && ev.kind == abi::kDebugBreak && ev.pc == fn_code(mixed), "hit", ev.kind)) return;
     abi::DebugInfo info{};
     s.info(info);
     check(s.cont_thread(s.pid() + 100000u, true) == abi::kErrNoEnt, "step nobody");

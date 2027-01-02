@@ -485,7 +485,38 @@ void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, siz
             if (!background || solid) return;
         }
         const jit::SpanFn span = gl.blank ? spanBlank : spanMask;
-        if (!span) return;
+        if (!span) {
+            // Portable C++ fallback for targets without a rivr 2D JIT backend.
+            const uint32_t dbytes = df.bytes();
+            auto over = [](const Px& src, const Px& dst) -> Px {
+                const uint32_t ia = 65535u - src.a;
+                return {
+                    static_cast<uint16_t>(src.r + mul(dst.r, ia)),
+                    static_cast<uint16_t>(src.g + mul(dst.g, ia)),
+                    static_cast<uint16_t>(src.b + mul(dst.b, ia)),
+                    static_cast<uint16_t>(src.a + mul(dst.a, ia)),
+                };
+            };
+            for (uint32_t y = 0; y < gl.h; ++y) {
+                volatile uint8_t* dst = at(d, gl.x, gl.y + y);
+                for (uint32_t x = 0; x < gl.w; ++x, dst += dbytes) {
+                    const uint16_t m = gl.blank ? uint16_t{0} : read_px(atlas, gl.ax + x, gl.ay + y).a;
+                    Px src = {mul(fg.r, m), mul(fg.g, m), mul(fg.b, m), mul(fg.a, m)};
+                    if (background) {
+                        const uint16_t im = static_cast<uint16_t>(65535u - m);
+                        src = {
+                            static_cast<uint16_t>(src.r + mul(bg.r, im)),
+                            static_cast<uint16_t>(src.g + mul(bg.g, im)),
+                            static_cast<uint16_t>(src.b + mul(bg.b, im)),
+                            static_cast<uint16_t>(src.a + mul(bg.a, im)),
+                        };
+                    }
+                    const Px out = (opaque || src.a == 65535u) ? src : over(src, unpack(load(dst, dbytes), df));
+                    store(dst, dbytes, pack(out, df));
+                }
+            }
+            return;
+        }
         const uint32_t fg8 = gl.blank ? 0u : px_to_argb8888(fg);
         const uint32_t bg8 = background ? px_to_argb8888(bg) : 0u;
         for (uint32_t y = 0; y < gl.h; ++y) {

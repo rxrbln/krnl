@@ -30,7 +30,7 @@ namespace gpu::sw::detail::jit_rop {
 RtFn lookup_rt(PipeFmt, const pipe::Blend&, bool) { return nullptr; }
 RtGroupFn lookup_rt_group(PipeFmt, const pipe::Blend&, bool) { return nullptr; }
 DsFn lookup_ds(PipeFmt, PipeCompare, bool) { return nullptr; }
-InterpFn lookup_interp(uint32_t, uint32_t) { return nullptr; }
+InterpFn lookup_interp(uint32_t, uint32_t, bool) { return nullptr; }
 Tex2dFn lookup_tex2d(PipeFmt, bool, abi::PipeWrap, abi::PipeWrap, bool) { return nullptr; }
 VFetchFn lookup_vfetch(PipeFmt) { return nullptr; }
 

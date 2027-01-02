@@ -639,6 +639,77 @@ longjmp:
     cmoveq  $0, 1, $0
     ret     $31, ($26), 1
 
+#elif defined(__hppa__) && defined(__LP64__)
+
+setjmp:
+    std     %r3,    0(%r26)
+    std     %r4,    8(%r26)
+    std     %r5,   16(%r26)
+    std     %r6,   24(%r26)
+    std     %r7,   32(%r26)
+    std     %r8,   40(%r26)
+    std     %r9,   48(%r26)
+    std     %r10,  56(%r26)
+    std     %r11,  64(%r26)
+    std     %r12,  72(%r26)
+    std     %r13,  80(%r26)
+    std     %r14,  88(%r26)
+    std     %r15,  96(%r26)
+    std     %r16, 104(%r26)
+    std     %r17, 112(%r26)
+    std     %r18, 120(%r26)
+    std     %r2,  128(%r26)   /* rp */
+    std     %r27, 136(%r26)   /* dp */
+    std     %r30, 144(%r26)   /* sp */
+    fstd    %fr12, 152(%r26)
+    fstd    %fr13, 160(%r26)
+    fstd    %fr14, 168(%r26)
+    fstd    %fr15, 176(%r26)
+    fstd    %fr16, 184(%r26)
+    fstd    %fr17, 192(%r26)
+    fstd    %fr18, 200(%r26)
+    fstd    %fr19, 208(%r26)
+    fstd    %fr20, 216(%r26)
+    fstd    %fr21, 224(%r26)
+    bve     (%r2)
+    ldi     0, %r28
+
+longjmp:
+    ldd       0(%r26), %r3
+    ldd       8(%r26), %r4
+    ldd      16(%r26), %r5
+    ldd      24(%r26), %r6
+    ldd      32(%r26), %r7
+    ldd      40(%r26), %r8
+    ldd      48(%r26), %r9
+    ldd      56(%r26), %r10
+    ldd      64(%r26), %r11
+    ldd      72(%r26), %r12
+    ldd      80(%r26), %r13
+    ldd      88(%r26), %r14
+    ldd      96(%r26), %r15
+    ldd     104(%r26), %r16
+    ldd     112(%r26), %r17
+    ldd     120(%r26), %r18
+    ldd     128(%r26), %r2    /* rp */
+    ldd     136(%r26), %r27   /* dp */
+    ldd     144(%r26), %r30   /* sp */
+    fldd    152(%r26), %fr12
+    fldd    160(%r26), %fr13
+    fldd    168(%r26), %fr14
+    fldd    176(%r26), %fr15
+    fldd    184(%r26), %fr16
+    fldd    192(%r26), %fr17
+    fldd    200(%r26), %fr18
+    fldd    208(%r26), %fr19
+    fldd    216(%r26), %fr20
+    fldd    224(%r26), %fr21
+    cmpib,<> 0, %r25, 1f
+    copy    %r25, %r28
+    ldi     1, %r28
+1:
+    bve,n   (%r2)
+
 #elif defined(__hppa__)
 
 setjmp:

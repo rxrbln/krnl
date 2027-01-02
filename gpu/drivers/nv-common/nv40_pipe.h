@@ -970,7 +970,8 @@ inline bool point_ms_program(ShaderObj* o, const S::Module& ir) {
 template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Draw& dr, DrawPlan& p, const char*& why,
                                      const P::TexBinding* stb = nullptr) {
     const bool c40 = curie(d);
-    p = DrawPlan{};
+    const DrawPlan empty_plan{};
+    p = empty_plan;
     if (!st.vs || !st.fs || !st.fs_ir) return refuse(why, "draw: shaders");
     if (st.gs || st.tcs || st.tes || st.ff) return refuse(why, "draw: geometry or tessellation");
     if (st.so.nbuf || (st.rs.flags & abi::kPipeRsDiscard)) return refuse(why, "draw: stream output");

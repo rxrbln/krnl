@@ -158,6 +158,8 @@ using ShEnv = usr::Vec<char>; // as in common/env_text.h
 #define SH_ARCH "ia64"
 #elif defined(__alpha__)
 #define SH_ARCH "alpha"
+#elif defined(__hppa__) && defined(__LP64__)
+#define SH_ARCH "hppa64"
 #elif defined(__hppa__)
 #define SH_ARCH "hppa"
 #elif defined(__bfin__)

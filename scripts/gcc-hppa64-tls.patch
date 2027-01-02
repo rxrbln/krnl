@@ -1,0 +1,61 @@
+--- gcc/config/pa/pa.md.orig	2027-01-02 00:51:12.735238760 +0100
++++ gcc/config/pa/pa.md	2027-01-02 00:51:59.881043973 +0100
+@@ -10521,7 +10521,20 @@
+   [(set_attr "type" "multi")
+    (set_attr "length" "4")])
+ 
+-(define_insn "tie_load"
++(define_expand "tie_load"
++  [(set (match_operand 0 "register_operand")
++        (unspec [(match_operand 1 "tie_symbolic_operand")] UNSPEC_TLSIE))
++   (clobber (reg R1_REGNUM))]
++  ""
++{
++  if (TARGET_64BIT)
++    emit_insn (gen_tie_loaddi (operands[0], operands[1]));
++  else
++    emit_insn (gen_tie_loadsi (operands[0], operands[1]));
++  DONE;
++})
++
++(define_insn "tie_loadsi"
+   [(set (match_operand:SI 0 "register_operand" "=r")
+         (unspec:SI [(match_operand 1 "tie_symbolic_operand" "")] UNSPEC_TLSIE))
+    (clobber (reg:SI R1_REGNUM))
+@@ -10534,6 +10547,19 @@
+   [(set_attr "type" "multi")
+    (set_attr "length" "8")])
+ 
++(define_insn "tie_loaddi"
++  [(set (match_operand:DI 0 "register_operand" "=r")
++        (unspec:DI [(match_operand 1 "tie_symbolic_operand" "")] UNSPEC_TLSIE))
++   (clobber (reg:DI R1_REGNUM))
++   (use (reg:DI R27_REGNUM))]
++  "TARGET_64BIT"
++  "*
++{
++  return \"addil LR'%1-$tls_ieoff$,%%r27\;ldo RR'%1-$tls_ieoff$(%%r1),%%r1\;ldd 0(%%r1),%0\";
++}"
++  [(set_attr "type" "multi")
++   (set_attr "length" "12")])
++
+ (define_expand "tie_load_pic"
+   [(set (match_operand 0 "register_operand")
+         (unspec [(match_operand 1 "tie_symbolic_operand")] UNSPEC_TLSIE_PIC))
+@@ -10565,13 +10591,13 @@
+         (unspec:DI [(match_operand 1 "tie_symbolic_operand" "")] UNSPEC_TLSIE_PIC))
+    (clobber (reg:DI R1_REGNUM))
+    (use (reg:DI R27_REGNUM))]
+-  "!TARGET_64BIT"
++  "TARGET_64BIT"
+   "*
+ {
+-  return \"addil LT'%1-$tls_ieoff$,%%r27\;ldd RT'%1-$tls_ieoff$(%%r1),%0\";
++  return \"addil LT'%1-$tls_ieoff$,%%r27\;ldo RT'%1-$tls_ieoff$(%%r1),%%r1\;ldd 0(%%r1),%0\";
+ }"
+   [(set_attr "type" "multi")
+-   (set_attr "length" "8")])
++   (set_attr "length" "12")])
+ 
+ (define_expand "tle_load"
+   [(set (match_operand 0 "register_operand")

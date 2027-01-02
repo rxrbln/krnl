@@ -592,7 +592,7 @@ def test(options, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=(*HOSTS, "alpha", "arm", "hppa", "mips", "mipsel", "ppc", "ppc64", "ppc64le", "riscv32", "sparc", "sparc64"), default="x86_64",
+    parser.add_argument("--arch", choices=(*HOSTS, "alpha", "arm", "hppa", "hppa64", "mips", "mipsel", "ppc", "ppc64", "ppc64le", "riscv32", "sparc", "sparc64"), default="x86_64",
                         help="x86 tests the VM86 backend, with --bochs also VT-x; riscv64 the H extension and aarch64 EL2 as QEMU emulates them; the others run x86 programs only")
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
     parser.add_argument("--linux64", help="also start this 64-bit one of the architecture with several CPUs")
